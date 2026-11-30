@@ -10,12 +10,26 @@
 
 local _M
 
+-- A candidate backend must provide every primitive this codebase consumes
+-- (band/bor/bxor — see core/session.lua, core/ip_reputation.lua,
+-- core/cidr.lua). A partial module — most notably the band-only
+-- `package.preload["bit"]` stubs installed by unit specs that are never
+-- restored — would otherwise bind here permanently and crash consumers on
+-- the missing primitive. Production backends (LuaJIT `bit`, stock `bit32`)
+-- are complete, so the gate changes nothing in the field.
+local function _complete(m)
+    return type(m) == "table"
+        and type(m.band) == "function"
+        and type(m.bor) == "function"
+        and type(m.bxor) == "function"
+end
+
 local ok, bit = pcall(require, "bit")
-if ok then
+if ok and _complete(bit) then
     _M = bit
 else
     ok, bit = pcall(require, "bit32")
-    if ok then
+    if ok and _complete(bit) then
         _M = bit
     else
         local function bitop(a, b, op)

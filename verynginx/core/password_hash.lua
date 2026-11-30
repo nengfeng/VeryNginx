@@ -34,10 +34,12 @@ local DEFAULT_ITERATIONS = 600000
 local SALT_BYTES = 16
 
 --- Constant-time string comparison to prevent timing attacks.
---- XOR every byte pair and OR the result into an accumulator; the final
---- accumulator is zero iff all bytes matched.  No short-circuit on the
---- first differing byte, and no algebraic collision (unlike the old
---- (a+b)*(a-b) = a²-b² identity which only checks sum-of-squares).
+--- XOR every byte pair and accumulate the result; the final accumulator
+--- is zero iff all bytes matched. No short-circuit on the first differing
+--- byte, and no algebraic collision (unlike the old (a+b)*(a-b) = a²-b²
+--- identity which only checks sum-of-squares). Uses the pure-Lua-capable
+--- bxor fallback instead of the LuaJIT-only `bit` global, so verify()
+--- works under stock Lua (CI unit tests).
 local function constant_time_compare(a, b)
     if type(a) ~= "string" or type(b) ~= "string" then
         return false
@@ -48,11 +50,15 @@ local function constant_time_compare(a, b)
     local result = 0
     for i = 1, #a do
         local ab, bb = a:byte(i), b:byte(i)
-        result = bit.bor(result, bxor(ab, bb))
+        -- any differing byte must keep the accumulator non-zero WITHOUT
+        -- carry cancellation (two equal xor values summed would roll to 0
+        -- in Lua's integer wraparound, mis-reporting equality): use a
+        -- monotone non-zero flag, never the raw xor sum.
+        local x = bxor(ab, bb)
+        if x ~= 0 then result = result + 1 end
     end
     return result == 0
 end
-
 --- PBKDF2-HMAC-SHA256 (single block, dkLen <= 32).
 -- Format: "p1$iterations$salt_b64$hash_b64"
 local function pbkdf2_hmac_sha256(password, salt, iterations)

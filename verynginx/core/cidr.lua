@@ -24,7 +24,14 @@ local cidr_parse_cache = {}
 local function parse_ipv4(s)
     local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
     if not a then return nil end
-    return (tonumber(a) * 16777216) + (tonumber(b) * 65536) + (tonumber(c) * 256) + tonumber(d)
+    local na, nb, nc, nd = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+    -- Octet range must be checked: "%d+" alone accepts "1.2.3.999" and
+    -- friends, which then flow into numeric CIDR comparisons or get stored
+    -- by config/whitelist validation as "valid" entries that can never match.
+    if na > 255 or nb > 255 or nc > 255 or nd > 255 then
+        return nil
+    end
+    return (na * 16777216) + (nb * 65536) + (nc * 256) + nd
 end
 
 _M.parse_ipv4 = parse_ipv4
@@ -37,12 +44,23 @@ local function cidr_mask(cidr)
     if pos then
         local subnet = parse_ipv4(cidr:sub(1, pos - 1))
         local bits = tonumber(cidr:sub(pos + 1))
-        if subnet and bits then
+        -- Prefix length outside 0..32 (e.g. "/33") must NOT reach the bit
+        -- math: 2^(32-33) is fractional, and bit.band() raises on
+        -- non-integers — violating this module's "never error" contract on
+        -- the request path. Treat it as unparseable.
+        if subnet and bits and bits == math.floor(bits)
+            and bits >= 0 and bits <= 32 then
             local mask = 0
             for _ = 1, bits do
                 mask = (mask * 2) + 1
             end
             result = { subnet = subnet, mask = mask * (2 ^ (32 - bits)) }
+        end
+    else
+        -- bare address == /32
+        local subnet = parse_ipv4(cidr)
+        if subnet then
+            result = { subnet = subnet, mask = 0xffffffff }
         end
     end
     cidr_parse_cache[cidr] = result

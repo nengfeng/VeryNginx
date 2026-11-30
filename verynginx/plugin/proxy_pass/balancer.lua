@@ -36,7 +36,7 @@ function _M.report_failure(upstream_name, node)
         return
     end
     local key = _circuit_breaker_key(upstream_name, node)
-    local fails = shared:incr(key .. ":fails", 1, 1)
+    local fails = shared:incr(key .. ":fails", 1, 0)
     if fails and fails >= 3 then
         shared:set(key, "open", 30)
         shared:delete(key .. ":fails")
