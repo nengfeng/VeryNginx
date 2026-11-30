@@ -172,10 +172,14 @@ function _M._record_uninspectable(ctx)
         if not already then
             ip_reputation.record_signal(ip, "waf_block")
             if config.kernel_ip_blocking and config.kernel_ip_blocking.enabled then
-                pcall(function()
+                local ok_ev, ev_err = pcall(function()
                     local kb = require "core.kernel_blocking.evidence"
                     kb.record_waf_block_evidence(ip)
                 end)
+                if not ok_ev then
+                    ngx.log(ngx.ERR, "waf: record_waf_block_evidence failed: ",
+                        tostring(ev_err))
+                end
             end
             ctx.set_action(ctx, "block", { code = 403, response = "forbidden_json" })
         end
@@ -233,9 +237,10 @@ local function evaluate_rules(rules, ctx, ip)
             -- left it undecided — and "undecided" is not a reason to block.
             -- Soft-category rules must not second-guess that; attack
             -- categories still run, since a crawler carrying an injection
-            -- payload is still an injection.
-            local rsw = config.ip_reputation and config.ip_reputation.rule_signal_weights
-            if type(rsw) == "table" and rsw[rule.category] ~= nil then
+            -- payload is still an injection. is_soft_category() re-checks the
+            -- weight value and refuses every hard attack category, so a
+            -- malformed `rule_signal_weights` entry cannot exempt SQLi/XSS.
+            if ip_reputation.is_soft_category(rule) then
                 exempt = true
             end
         end
@@ -300,7 +305,11 @@ local function evaluate_rules(rules, ctx, ip)
             ip_reputation.set_pending(ip)
             -- Track which rule triggered the challenge (set-like, avoids string concat)
             local pending_key = "ip_rep:pending_rules:" .. ip .. ":" .. rule.id
-            ngx.shared.ip_reputation:add(pending_key, "1", 600)
+            local added, add_err = ngx.shared.ip_reputation:add(pending_key, "1", 600)
+            if not added and add_err and add_err ~= "exists" then
+                ngx.log(ngx.WARN, "waf: could not record pending challenge rule: ",
+                    tostring(add_err))
+            end
             -- Increment challenge served counter
             metrics.incr("ip_reputation_challenge_served_total", 1, {})
             ctx.set_action(ctx, "challenge", {
@@ -317,12 +326,29 @@ local function evaluate_rules(rules, ctx, ip)
     return false
 end
 
+local function load_fallback_rules()
+    local ok, fallback = pcall(require, "plugin.filter.rules")
+    if not ok or type(fallback) ~= "table" or type(fallback.load_rules) ~= "function" then
+        return nil
+    end
+    local ok_load, fb = pcall(fallback.load_rules)
+    if not ok_load or type(fb) ~= "table" or #fb == 0 then
+        return nil
+    end
+    return split_rules(fb)
+end
+
 local function get_cached_rules()
     local shared = ngx.shared.vn_config
     if not shared then
         local rules_obj = waf_manager.load_rules()
-        if not rules_obj then return nil, nil end
-        return split_rules(rules_obj.rules)
+        local rules = rules_obj and rules_obj.rules
+        if type(rules) ~= "table" or #rules == 0 then
+            local h, c = load_fallback_rules()
+            if not h then return nil, nil, "rules_unavailable" end
+            return h, c
+        end
+        return split_rules(rules)
     end
     -- Lightweight version fast-path: read the *committed* version key
     -- (waf_rules_version), which save_rules only sets AFTER the chunked cache
@@ -336,10 +362,8 @@ local function get_cached_rules()
     end
     local rules_obj = waf_manager.load_rules()
     if not rules_obj or not rules_obj.rules or #rules_obj.rules == 0 then
-        local fallback = require "plugin.filter.rules"
-        local fb = fallback.load_rules()
-        if not fb or #fb == 0 then return nil, nil end
-        local h, c = split_rules(fb)
+        local h, c = load_fallback_rules()
+        if not h then return nil, nil, "rules_unavailable" end
         _rule_cache.version = version_raw and tonumber(version_raw) or 0
         _rule_cache.hard_block, _rule_cache.challenge = h, c
         return h, c
@@ -403,7 +427,9 @@ function _M.on_access(ctx)
     if ja3 then
         local match = fingerprint_db.match(ctx.request.tls_fingerprint or ja3)
         if match then
-            if match.action == "block" and (config.fingerprints.auto_block_scanners ~= false) then
+            local fp_cfg = config and config.fingerprints
+            if match.action == "block"
+                    and (type(fp_cfg) ~= "table" or fp_cfg.auto_block_scanners ~= false) then
                 ip_reputation.record_signal(ip, "fingerprint_block")
                 ctx.set_action(ctx, "block", { code = 403, response = "forbidden_json" })
                 return
@@ -465,8 +491,16 @@ function _M.on_access(ctx)
     end
 
     -- 加载规则并按类型分组（带版本号缓存）
-    local hard_block_rules, challenge_rules = get_cached_rules()
+    local hard_block_rules, challenge_rules, rules_err = get_cached_rules()
     if not hard_block_rules then
+        -- "No rules" and "rules could not be loaded" are different states.
+        -- Silently returning here made a corrupt/evicted cache a fail-open
+        -- bypass of the entire WAF. There is no safe rule set to evaluate, so
+        -- fail closed and make the failure visible.
+        ngx.log(ngx.ERR, "waf: no rule set available (", tostring(rules_err),
+            "); failing closed")
+        metrics.incr("waf_rules_unavailable_total", 1, {})
+        ctx.set_action(ctx, "block", { code = 503, response = "forbidden_json" })
         return
     end
 
@@ -510,10 +544,14 @@ function _M.on_access(ctx)
         ip_reputation.record_signal(ip, "challenge_fail")
         ip_reputation.clear_pending(ip)
         if config.kernel_ip_blocking and config.kernel_ip_blocking.enabled then
-            pcall(function()
+            local ok_ev, ev_err = pcall(function()
                 local kb_evidence = require "core.kernel_blocking.evidence"
                 kb_evidence.record_challenge_fail_evidence(ip)
             end)
+            if not ok_ev then
+                ngx.log(ngx.ERR, "waf: record_challenge_fail_evidence failed: ",
+                    tostring(ev_err))
+            end
         end
     end
 

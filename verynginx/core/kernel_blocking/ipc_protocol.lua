@@ -56,7 +56,13 @@ function _M.encode_request(request_id, operation, source, payload)
         source = source,
         payload = payload or {},
     }
-    local body = json.encode(envelope)
+    -- dkjson raises on unsupported values (function/userdata/circular table).
+    -- Convert that into a normal error so the caller can fail closed and log
+    -- instead of unwinding through the socket lock.
+    local ok_enc, body = pcall(json.encode, envelope)
+    if not ok_enc or type(body) ~= "string" or body == "" then
+        return nil, "encode_error"
+    end
     if #body > MAX_FRAME_BYTES then
         return nil, "frame_too_large"
     end

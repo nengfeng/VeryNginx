@@ -43,8 +43,12 @@ function _M.precompute(matcher_def)
         return matcher_def
     end
     if not matcher_def._matcher_crc and ngx and ngx.crc32_short then
-        -- encode before the "_" keys exist so the crc covers only conditions
-        matcher_def._matcher_crc = ngx.crc32_short(json.encode(matcher_def))
+        -- encode before the "_" keys exist so the crc covers only conditions.
+        -- pcall: a malformed definition must not abort config compile.
+        local ok_enc, encoded = pcall(json.encode, matcher_def)
+        if ok_enc and type(encoded) == "string" then
+            matcher_def._matcher_crc = ngx.crc32_short(encoded)
+        end
     end
     local sorted = {}
     for condition_type, condition in pairs(matcher_def) do
@@ -84,13 +88,20 @@ function _M.resolve(rule)
 end
 
 function _M.test(matcher_def, ctx)
-    if not matcher_def or next(matcher_def) == nil then
-        return true
+    -- An empty/unknown definition must never mean "match everything": a
+    -- block/challenge rule with a blank matcher would otherwise become a
+    -- global rule. Saving rejects it too (waf-rule-manager.validate_rule),
+    -- but the runtime stays safe for legacy/corrupt rule sets.
+    if type(matcher_def) ~= "table" or next(matcher_def) == nil then
+        return false
     end
 
-    local cache_key = matcher_def and matcher_def._matcher_crc
-    if not cache_key then
-        cache_key = ngx and ngx.crc32_short and ngx.crc32_short(json.encode(matcher_def))
+    local cache_key = matcher_def._matcher_crc
+    if not cache_key and ngx and ngx.crc32_short then
+        local ok_enc, encoded = pcall(json.encode, matcher_def)
+        if ok_enc and type(encoded) == "string" then
+            cache_key = ngx.crc32_short(encoded)
+        end
     end
     if cache_key and ctx and ctx.match_cache and ctx.match_cache[cache_key] ~= nil then
         return ctx.match_cache[cache_key]
@@ -111,10 +122,22 @@ function _M.test(matcher_def, ctx)
         end
         table.sort(sorted, function(a, b) return a.order < b.order end)
     end
+    if #sorted == 0 then
+        -- Metadata-only table (precompute() adds _matcher_crc/_sorted_conditions)
+        -- or an inline {}: no conditions means no match, not match-all.
+        return false
+    end
     for _, entry in ipairs(sorted) do
         local handler = _M.registry[entry.type]
         if handler then
-            local ok = handler(entry.cond, ctx)
+            local call_ok, ok = pcall(handler, entry.cond, ctx)
+            if not call_ok then
+                if ngx and ngx.log then
+                    ngx.log(ngx.WARN, "matcher: handler for '", tostring(entry.type),
+                        "' raised: ", tostring(ok))
+                end
+                ok = false
+            end
             if not ok then
                 result = false
                 break

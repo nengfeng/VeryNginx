@@ -71,12 +71,26 @@ local function cfg()
     if not ok or not config then return DEFAULTS end
     local m = config.mysql_monitor
     if type(m) ~= "table" then return DEFAULTS end
+    local top = tonumber(m.top_queries) or DEFAULTS.top_queries
+    if top < 1 then top = 1 elseif top > 100 then top = 100 end
+    local cnf = type(m.cnf) == "string" and m.cnf ~= "" and m.cnf or DEFAULTS.cnf
+    -- Never hand a relative path to io.open: the worker's CWD is not the
+    -- install directory, so it would silently read the wrong file (or none).
+    if cnf:sub(1, 1) ~= "/" then cnf = DEFAULTS.cnf end
     return {
         enabled = m.enabled == true,
-        cnf = type(m.cnf) == "string" and m.cnf ~= "" and m.cnf or DEFAULTS.cnf,
+        cnf = cnf,
         tables = type(m.tables) == "table" and m.tables or DEFAULTS.tables,
-        top_queries = tonumber(m.top_queries) or DEFAULTS.top_queries,
+        top_queries = top,
     }
+end
+
+-- Table/database names are identifiers, not free SQL. The config validator
+-- enforces this at save time; re-check at runtime so a legacy/hand-edited
+-- config cannot inject a clause through information_schema.TABLES.
+local function valid_identifier(s)
+    return type(s) == "string" and #s >= 1 and #s <= 64
+        and s:match("^[%w_$]+$") ~= nil
 end
 
 -- ---------------------------------------------------------------------------
@@ -99,8 +113,13 @@ local function read_credentials(path)
     if not f then return nil, "credentials file not readable: " .. path end
     local in_client = false
     for line in f:lines() do
-        line = line:gsub("#.*$", "")
         line = line:gsub("^%s+", ""):gsub("%s+$", "")
+        -- MySQL option files treat # and ; as comment introducers at the
+        -- START of a line only. Stripping from the first '#' anywhere would
+        -- truncate a password such as "abc#def" into "abc".
+        if line:sub(1, 1) == "#" or line:sub(1, 1) == ";" then
+            line = ""
+        end
         if line:match("^%[.*%]$") then
             -- A section header: only [client] holds what we need.
             in_client = (line == "[client]")
@@ -177,7 +196,14 @@ local function query(sql)
     if not c.enabled then return nil end
     local m, err = get_conn()
     if not m then return nil, err end
-    local res, qerr = m:query(sql)
+    local ok_call, res, qerr = pcall(m.query, m, sql)
+    if not ok_call then
+        -- A cosocket error can be raised rather than returned. Drop the
+        -- connection so the next collection starts clean and surface the
+        -- real reason instead of losing it in the timer's outer pcall.
+        drop_conn()
+        return nil, tostring(res)
+    end
     if not res then
         -- A stale or broken connection: drop it so the next attempt makes a
         -- new one.
@@ -215,7 +241,7 @@ function _M.collect()
         "FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME IN " ..
         "('Threads_connected','Threads_running','Max_used_connections'," ..
         "'Slow_queries','Questions','Uptime','Aborted_connects')")
-    if not rows then return nil, "status query failed" end
+    if not rows then return nil, "status query failed: " .. tostring(rows) end
     for _, row in ipairs(rows) do
         local k = field(row, "var_name")
         local v = field(row, "var_value")
@@ -240,32 +266,43 @@ function _M.collect()
     local shared = ngx.shared.statistics
     local tables = {}
     for db, list in pairs(c.tables) do
-        tables[db] = {}
-        for _, t in ipairs(list) do
-            local r = query(string.format(
-                "SELECT TABLE_ROWS AS row_est, " ..
-                "ROUND((DATA_LENGTH+INDEX_LENGTH)/1048576,1) AS size_mb " ..
-                "FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s",
-                string.format("%q", db), string.format("%q", t)))
-            if r and r[1] then
-                local rows_est = tonumber(field(r[1], "row_est")) or 0
-                local mb = tonumber(field(r[1], "size_mb")) or 0
-                local prev, prev_ts = 0, 0
-                if shared then
-                    prev = tonumber(shared:get("mysql:rows:" .. db .. ":" .. t) or 0) or 0
-                    prev_ts = tonumber(shared:get("mysql:rows_ts:" .. db .. ":" .. t) or 0) or 0
+        if valid_identifier(db) and type(list) == "table" then
+            tables[db] = {}
+            for _, t in ipairs(list) do
+                if not valid_identifier(t) then
+                    ngx.log(ngx.WARN, "mysql_monitor: skipping invalid table identifier in ",
+                        tostring(db))
+                    goto next_table
                 end
-                tables[db][t] = {
-                    rows = rows_est,
-                    mb = mb,
-                    previous_rows = prev,
-                    growth = rows_est - prev,
-                    window_s = (prev_ts > 0) and (ngx.now() - prev_ts) or nil,
-                }
-                if shared then
-                    dict_guard.set(shared, "live.mysql", "mysql:rows:" .. db .. ":" .. t, rows_est)
-                    dict_guard.set(shared, "live.mysql", "mysql:rows_ts:" .. db .. ":" .. t, ngx.now())
+                -- Identifiers are validated to [A-Za-z0-9_$], so a plain
+                -- single-quoted literal is safe regardless of sql_mode (no
+                -- quote/backslash can appear in the value).
+                local r = query(string.format(
+                    "SELECT TABLE_ROWS AS row_est, " ..
+                    "ROUND((DATA_LENGTH+INDEX_LENGTH)/1048576,1) AS size_mb " ..
+                    "FROM information_schema.TABLES WHERE TABLE_SCHEMA='%s' AND TABLE_NAME='%s'",
+                    db, t))
+                if r and r[1] then
+                    local rows_est = tonumber(field(r[1], "row_est")) or 0
+                    local mb = tonumber(field(r[1], "size_mb")) or 0
+                    local prev, prev_ts = 0, 0
+                    if shared then
+                        prev = tonumber(shared:get("mysql:rows:" .. db .. ":" .. t) or 0) or 0
+                        prev_ts = tonumber(shared:get("mysql:rows_ts:" .. db .. ":" .. t) or 0) or 0
+                    end
+                    tables[db][t] = {
+                        rows = rows_est,
+                        mb = mb,
+                        previous_rows = prev,
+                        growth = rows_est - prev,
+                        window_s = (prev_ts > 0) and (ngx.now() - prev_ts) or nil,
+                    }
+                    if shared then
+                        dict_guard.set(shared, "live.mysql", "mysql:rows:" .. db .. ":" .. t, rows_est)
+                        dict_guard.set(shared, "live.mysql", "mysql:rows_ts:" .. db .. ":" .. t, ngx.now())
+                    end
                 end
+                ::next_table::
             end
         end
     end
@@ -313,6 +350,11 @@ function _M.collect()
         dict_guard.set(ngx.shared.statistics, "live.mysql", "mysql:last", encoded)
     end
     return out
+end
+
+--- Close the cached connection (called from exit hooks / tests).
+function _M.close()
+    drop_conn()
 end
 
 --- The last collected reading, or nil if the monitor is off.

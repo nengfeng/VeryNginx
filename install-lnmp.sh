@@ -101,16 +101,61 @@ if 'admin' not in config or not config['admin']:
     config['admin'] = [{'user': os.environ['VN_USER'], 'enable': True}]
 config['admin'][0]['password_hash'] = hash_str
 config['admin'][0]['password'] = None
-if not isinstance(config.get('security'), dict):
-    config['security'] = {}
-if not config['security'].get('session_secret'):
-    config['security']['session_secret'] = secrets.token_hex(32)
 json.dump(config, open(os.environ['VN_CONFIG'], 'w'), indent=4)
 print('OK')
 PYEOF
   out=$(python3 "$py_script" 2>&1) || { rm -f "$py_script"; die "Failed to generate password hash (python3 required): $out"; }
   rm -f "$py_script"
   [ "$out" = "OK" ] || { warn "Password hash generation failed: $out"; return 1; }
+}
+
+# Generate security.session_secret independently of the admin-password path.
+# setup_admin_password() returns early when a password hash already exists, so
+# keeping this inside write_admin_hash() meant an existing install could never
+# backfill the secret (and api/auth.lua then rejected every login). Idempotent:
+# a non-empty secret is never replaced.
+ensure_session_secret() {
+  local config_file="$1"
+  [ -f "$config_file" ] || return 0
+  python3 - "$config_file" << 'PYEOF'
+import json, os, secrets, sys, tempfile
+path = sys.argv[1]
+try:
+    with open(path, 'r', encoding='utf-8') as f:
+        cfg = json.load(f)
+except Exception as exc:
+    sys.stderr.write('cannot read config: %s\n' % exc)
+    sys.exit(1)
+sec = cfg.get('security')
+if not isinstance(sec, dict):
+    sec = {}
+    cfg['security'] = sec
+if isinstance(sec.get('session_secret'), str) and sec['session_secret'] != '':
+    sys.exit(0)
+sec['session_secret'] = secrets.token_hex(32)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or '.',
+                           prefix='.config.', suffix='.tmp')
+try:
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, indent=4)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+print('generated')
+PYEOF
+  local rc=$?
+  if [ $rc -eq 0 ]; then
+    info "Ensured security.session_secret ✓"
+  else
+    warn "Could not ensure security.session_secret (panel login will fail)"
+  fi
+  return $rc
 }
 
 
@@ -281,6 +326,9 @@ install_files() {
 
   # Set admin password
   setup_admin_password "$config_file"
+  # Independent of the admin path: an existing password_hash must not stop the
+  # secret from being generated on an upgraded install.
+  ensure_session_secret "$config_file" || true
 
   # Make configs writable by nginx worker (Lua needs write access for
   # waf-rules.json persistence and writable-dir detection)

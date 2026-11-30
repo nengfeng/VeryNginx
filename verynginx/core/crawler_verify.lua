@@ -66,6 +66,14 @@ local DEFAULTS = {
     vendors = {},
 }
 
+local function clamp_number(value, default, lo, hi)
+    local n = tonumber(value)
+    if not n or n ~= n then return default end
+    if n < lo then n = lo end
+    if n > hi then n = hi end
+    return n
+end
+
 local function cfg()
     local raw = config.ip_reputation
     local cv = raw and raw.crawler_verify
@@ -130,6 +138,7 @@ end
 
 --- Cached verdict for an address, or nil when nothing is known yet.
 function _M.verdict(ip)
+    if type(ip) ~= "string" or ip == "" then return nil end
     local s = shared()
     if not s then return nil end
     local v = s:get(VERDICT_PREFIX .. ip)
@@ -144,7 +153,12 @@ end
 local function store_verdict(ip, verdict, ttl)
     local s = shared()
     if not s then return end
-    dict_guard.set(s, "crawler_verify.verdict", VERDICT_PREFIX .. ip, verdict, ttl)
+    local ok, err = pcall(dict_guard.set, s, "crawler_verify.verdict",
+        VERDICT_PREFIX .. ip, verdict, ttl)
+    if not ok then
+        ngx.log(ngx.WARN, "crawler_verify: could not store verdict for ", ip, ": ",
+            tostring(err))
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -191,7 +205,7 @@ local function new_resolver(ns)
     local r, err = dns:new({
         nameservers = { ns },
         retrans = 1,                 -- one shot: a slow verdict is worse than none
-        timeout = cfg().timeout_ms or DEFAULTS.timeout_ms,
+        timeout = clamp_number(cfg().timeout_ms, DEFAULTS.timeout_ms, 100, 10000),
         cache = false,               -- the verdict cache above is the cache
     })
     if not r then return nil, err end
@@ -230,14 +244,15 @@ end
 local function ask_resolver(ns, ip, vendor)
     local r, err = new_resolver(ns)
     if not r then return nil, tostring(err) end
-    resolver_health[ns] = true
     local answers, qerr = r:reverse_query(ip)
     if qerr or not answers then
         -- The resolver did not answer. That is our DNS, not this crawler, and
         -- it must not be mistaken for a negative answer — otherwise a resolver
         -- hiccup starts blocking real search crawlers.
+        resolver_health[ns] = nil
         return nil, "PTR query failed: " .. tostring(qerr)
     end
+    resolver_health[ns] = true
     if #answers == 0 then
         -- Answered, and the answer is "this address has no reverse name".
         -- Every vendor crawler has one, so this is evidence, not silence.
@@ -261,7 +276,20 @@ local function ask_resolver(ns, ip, vendor)
     end
     local a = first_a(fwd)
     if not a then return nil, "forward answer had no A record" end
-    if a ~= ip then
+    local canonical
+    local ok_enc, ip_enc = pcall(require, "core.kernel_blocking.ip_encoding")
+    if ok_enc and ip_enc and ip_enc.canonical_ip then
+        canonical = ip_enc.canonical_ip
+    end
+    local same = (a == ip)
+    if not same and canonical then
+        -- Compare canonical forms: ::ffff:a.b.c.d vs a.b.c.d, IPv6 case and
+        -- zero compression, and IPv4 leading zeros are all the same address.
+        local ca = canonical(a)
+        local ci = canonical(ip)
+        same = (ca == ci)
+    end
+    if not same then
         -- The name is inside the vendor domain but points somewhere else: a
         -- stale or tampered PTR. Either way this is not our address.
         return V_FAKE, name .. " resolves to " .. a .. ", not " .. ip
@@ -283,8 +311,13 @@ local function verify_now(ip, vendor_key)
         return V_UNKNOWN
     end
 
-    local need = math.max(1, tonumber(cfg().min_agreement) or DEFAULTS.min_agreement)
-    if need > #resolvers then need = #resolvers end
+    local need = clamp_number(cfg().min_agreement, DEFAULTS.min_agreement, 1, #resolvers)
+    -- A condemnation is more consequential than a pass: require at least two
+    -- agreeing resolvers when that many are configured, even if the operator
+    -- lowered min_agreement to 1. With one resolver configured there is
+    -- nothing to corroborate, so keep the single vote.
+    local need_fake = need
+    if #resolvers >= 2 and need_fake < 2 then need_fake = 2 end
 
     local votes_verified, votes_fake, votes_unknown = 0, 0, 0
     local sample_err
@@ -297,11 +330,13 @@ local function verify_now(ip, vendor_key)
     end
 
     if votes_verified >= need then
-        store_verdict(ip, V_VERIFIED, cfg().verify_ttl_pass or DEFAULTS.verify_ttl_pass)
+        store_verdict(ip, V_VERIFIED,
+            clamp_number(cfg().verify_ttl_pass, DEFAULTS.verify_ttl_pass, 1, 604800))
         return V_VERIFIED
     end
-    if votes_fake >= need then
-        store_verdict(ip, V_FAKE, cfg().verify_ttl_fail or DEFAULTS.verify_ttl_fail)
+    if votes_fake >= need_fake then
+        store_verdict(ip, V_FAKE,
+            clamp_number(cfg().verify_ttl_fail, DEFAULTS.verify_ttl_fail, 1, 604800))
         return V_FAKE
     end
     -- Resolvers disagreed, or only some answered. Deliberately NOT cached as
@@ -321,11 +356,21 @@ function _M.schedule(ip, vendor_key)
     if s then
         -- The shared dict is not atomic, so this is an approximate ceiling:
         -- good enough to stop a spoofed User-Agent from turning the server
-        -- into a DNS amplifier, which is the actual risk here.
-        local n = s:incr(RATE_KEY, 1, 0, 60) or 0
-        if n > (tonumber(cfg().rate_limit_per_minute)
-                or DEFAULTS.rate_limit_per_minute) then
-            return false
+        -- into a DNS amplifier, which is the actual risk here. 0 disables the
+        -- limiter explicitly; a negative/malformed value is treated as 0.
+        local limit = clamp_number(cfg().rate_limit_per_minute,
+            DEFAULTS.rate_limit_per_minute, 0, 100000)
+        if limit > 0 then
+            local n, ierr = s:incr(RATE_KEY, 1, 0, 60)
+            if not n then
+                -- Cannot enforce the amplifier ceiling: do not schedule DNS.
+                ngx.log(ngx.WARN, "crawler_verify: rate counter unavailable: ",
+                    tostring(ierr))
+                return false
+            end
+            if n > limit then
+                return false
+            end
         end
     end
 
@@ -346,7 +391,12 @@ end
 --- Force a synchronous check. Used by the offline batch tool path, never by
 --- the request handler — this one does block on DNS.
 function _M.verify_sync(ip, vendor_key)
-    return verify_now(ip, vendor_key)
+    local ok, verdict = pcall(verify_now, ip, vendor_key)
+    if not ok then
+        ngx.log(ngx.ERR, "crawler_verify: verify_sync raised: ", tostring(verdict))
+        return V_UNKNOWN
+    end
+    return verdict
 end
 
 --- Drop a cached verdict so the next request re-verifies.

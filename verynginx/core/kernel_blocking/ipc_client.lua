@@ -108,7 +108,10 @@ end
 local function close_socket_no_backoff()
     local had_socket = socket ~= nil
     if socket then
-        socket:close()
+        local ok_close, err_close = pcall(function() socket:close() end)
+        if not ok_close then
+            ngx.log(ngx.WARN, "kernel_blocking: socket:close failed: ", tostring(err_close))
+        end
         socket = nil
     end
     -- Design §8.3.4: only real disconnects invalidate scope binding.
@@ -260,12 +263,23 @@ function _M.request(operation, source, payload)
             return nil, encode_err or "encoding_error"
         end
 
-        -- Send
-        local bytes = socket:send(framed)
-        if not bytes then
-            close_socket_no_backoff()
-            _M.record_error("send_error", operation)
-            return nil, "send_error"
+        -- Send. ngx cosocket send() may report a partial write; sending only
+        -- the first slice would desynchronise the length-prefixed stream and
+        -- the next read would see garbage.
+        local sent = 0
+        while sent < #framed do
+            local bytes, send_err, partial = socket:send(framed:sub(sent + 1))
+            if bytes then
+                sent = sent + bytes
+            elseif partial and partial > 0 then
+                sent = sent + partial
+            else
+                close_socket_no_backoff()
+                _M.record_error("send_error", operation)
+                ngx.log(ngx.WARN, "ipc_client: send failed after ", sent, "/",
+                    #framed, " bytes: ", tostring(send_err))
+                return nil, "send_error"
+            end
         end
 
         -- Read response via event-driven receive (2-phase: length prefix then payload)
@@ -297,6 +311,11 @@ function _M.request(operation, source, payload)
             close_socket_no_backoff()
             _M.record_error(recv_err2 or "closed", operation)
             return nil, recv_err2 or "closed"
+        end
+        if #body ~= payload_len then
+            close_socket_no_backoff()
+            _M.record_error("short_read", operation)
+            return nil, "short_read"
         end
         local envelope, dec_err = proto.decode_response(body)
         if not envelope then
@@ -342,7 +361,19 @@ function _M.request(operation, source, payload)
     local may_retry = SCOPE_FREE[operation] == true
     while true do
         try = try + 1
-        ok_result, err_result = do_request()
+        -- pcall is the finally block: an exception inside do_request (a
+        -- cosocket method raising, a bad payload, a bug) must not leak the
+        -- per-worker request lock, which would stall every later IPC call in
+        -- this worker for the lock TTL and then fail closed.
+        local call_ok, r1, r2 = pcall(do_request)
+        if call_ok then
+            ok_result, err_result = r1, r2
+        else
+            close_socket_no_backoff()
+            _M.record_error("request_exception", operation)
+            ok_result, err_result = nil, "request_exception"
+            ngx.log(ngx.ERR, "ipc_client: '", operation, "' raised: ", tostring(r1))
+        end
         if ok_result or not may_retry or not RETRYABLE[err_result] or try >= 2 then break end
         -- A failed send/read already closed the socket via close_socket_no_backoff,
         -- which invalidated scope binding; ensure_connected() on the retry will

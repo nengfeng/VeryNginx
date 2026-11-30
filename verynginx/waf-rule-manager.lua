@@ -768,6 +768,28 @@ function _M.validate_rule(rule)
     elseif type(rule.matcher) ~= "table" then
         return false, "matcher must be a string reference or inline table"
     end
+    -- An empty matcher used to mean "match all" at runtime, turning a
+    -- half-filled block rule into a global block. Require at least one real
+    -- condition (underscore-prefixed fields are compile-time metadata).
+    do
+        local effective = rule.matcher
+        if type(effective) == "string" then
+            local cfg = require("core.config")
+            effective = cfg.matcher and cfg.matcher[effective]
+        end
+        if type(effective) == "table" then
+            local has_condition = false
+            for k in pairs(effective) do
+                if type(k) == "string" and k:sub(1, 1) ~= "_" then
+                    has_condition = true
+                    break
+                end
+            end
+            if not has_condition then
+                return false, "matcher must contain at least one condition"
+            end
+        end
+    end
     -- Validate IP matcher values: the matcher engine (matcher/ip.lua) only does
     -- plain string equality ("=") or regex ("≈") — it has no CIDR support. A
     -- value like "10.0.0.0/8" would validate as an IP here (once stripped) but

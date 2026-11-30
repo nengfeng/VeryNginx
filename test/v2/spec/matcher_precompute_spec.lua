@@ -77,7 +77,7 @@ describe("matcher precompute", function()
         local md = { URI = { operator = "=", value = "/x" }, _matcher_crc = 12345 }
         assert.is_true(matcher.test(md, ctx()))
         local only_meta = { _matcher_crc = 12345 }
-        assert.is_true(matcher.test(only_meta, ctx()),
-            "metadata-only def has no real conditions")
+        assert.is_false(matcher.test(only_meta, ctx()),
+            "metadata-only def has no real conditions and must not match all")
     end)
 end)

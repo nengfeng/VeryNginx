@@ -79,6 +79,12 @@ describe("waf-rule-manager", function()
             assert.matches("table", err)
         end)
 
+        it("rejects an empty inline matcher (never match-all)", function()
+            local ok, err = waf.validate_rule(r({ matcher = {} }))
+            assert.is.falsy(ok)
+            assert.matches("at least one condition", err)
+        end)
+
         it("requires name", function()
             local ok, err = waf.validate_rule(r({ name = "" }))
             assert.is.falsy(ok)

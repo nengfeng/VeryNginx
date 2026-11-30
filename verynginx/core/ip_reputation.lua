@@ -294,6 +294,32 @@ end
 --
 -- @param rule table|nil: a WAF rule (nil-safe, e.g. for signals with no rule)
 -- @return number: points to charge (>= 1)
+-- Attack categories that must never be exempted for a verified crawler,
+-- even if an operator adds a rule_signal_weights entry for them. A crawler
+-- fetching a URL that carries an injection is still an injection. Only
+-- explicitly soft categories (bot) can be exempted.
+local HARD_ATTACK_CATEGORIES = {
+    sqli = true, xss = true, rce = true, lfi = true, rfi = true,
+    path_traversal = true, scanner = true, brute = true, spam = true,
+    ssrf = true, crlf = true, deserialization = true, custom = true,
+}
+
+function _M.is_hard_attack_category(category)
+    return type(category) == "string" and HARD_ATTACK_CATEGORIES[category] == true
+end
+
+--- True when a rule belongs to a category that may be skipped for a verified
+-- crawler: it must carry a valid weight (number >= 1) and must not be a hard
+-- attack category. Invalid weights (0, "x", negative) do NOT exempt.
+function _M.is_soft_category(rule)
+    local cat = rule and rule.category
+    if type(cat) ~= "string" or HARD_ATTACK_CATEGORIES[cat] then return false end
+    local by_cat = raw_cfg().rule_signal_weights
+    if type(by_cat) ~= "table" then return false end
+    local w = by_cat[cat]
+    return type(w) == "number" and w >= 1
+end
+
 function _M.signal_weight_for_rule(rule)
     local base = cfg_val("signals").waf_block or DEFAULTS.signals.waf_block
     if not rule then return base end
@@ -324,9 +350,7 @@ end
 -- @param ip string
 -- @return boolean
 function _M.is_crawler_exempt(rule, ip)
-    local by_cat = raw_cfg().rule_signal_weights
-    if type(by_cat) ~= "table" or not rule or not rule.category then return false end
-    if by_cat[rule.category] == nil then return false end
+    if not _M.is_soft_category(rule) then return false end
     if cidr.match_any(ip, raw_cfg().crawler_ip_whitelist) then return true end
     if cidr.match_any(ip, raw_cfg().crawler_ip_verified) then return true end
     -- crawler_ip_verified may legitimately hold bare IPv6 addresses. The

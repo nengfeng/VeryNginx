@@ -36,7 +36,20 @@ _M.schema = {
         -- Optional database visibility. Off unless enabled, and the credentials
         -- live in a file the config points at rather than in the config
         -- itself, which is served to the panel.
-        mysql_monitor = leaf({ type = "table", default = {} }),
+        mysql_monitor = {
+            type = "object",
+            default = { enabled = false, cnf = "/opt/verynginx/configs/mysql-monitor.cnf",
+                        tables = {}, top_queries = 8 },
+            children = {
+                enabled = leaf({ type = "boolean", default = false }),
+                cnf = leaf({ type = "string", default = "/opt/verynginx/configs/mysql-monitor.cnf" }),
+                top_queries = leaf({ type = "integer", default = 8, min = 1, max = 100 }),
+                -- Dynamic database -> array of table names map. Shape is
+                -- checked in validate_config because keys are user data.
+                tables = leaf({ type = "object", default = {}, preserve_unknown = true }),
+            },
+            preserve_unknown = true,
+        },
         backend_upstream = leaf({ type = "table", default = {} }),
         response = leaf({ type = "table", default = {} }),
         plugin = leaf({
@@ -347,6 +360,20 @@ _M.schema = {
                                 require_forward_confirm = true,
                             },
                         },
+                    },
+                    children = {
+                        enabled = leaf({ type = "boolean", default = false }),
+                        resolvers = leaf({ type = "array", default = {
+                            "8.8.8.8", "1.1.1.1", "223.5.5.5", "119.29.29.29" },
+                            items = "string", max = 16 }),
+                        min_agreement = leaf({ type = "integer", default = 2, min = 1, max = 16 }),
+                        timeout_ms = leaf({ type = "integer", default = 1200, min = 100, max = 10000 }),
+                        verify_ttl_pass = leaf({ type = "integer", default = 86400, min = 0, max = 604800 }),
+                        verify_ttl_fail = leaf({ type = "integer", default = 3600, min = 0, max = 604800 }),
+                        rate_limit_per_minute = leaf({ type = "integer", default = 60, min = 0, max = 100000 }),
+                        -- Dynamic vendor map; its shape is checked in
+                        -- validate_config (key / ua_pattern / domains types).
+                        vendors = leaf({ type = "object", default = {}, preserve_unknown = true }),
                     },
                     preserve_unknown = true,
                 },
@@ -1027,6 +1054,214 @@ local function validate_config(config)
                 local ok, err = validate_rule_group(rules, group_name, config)
                 if not ok then
                     return false, err
+                end
+            end
+        end
+    end
+
+    -- ------------------------------------------------------------------
+    -- ip_reputation.rule_signal_weights: only known categories, numeric >= 1.
+    -- A nil/0/string weight must not silently exempt an attack category at
+    -- request time (see ip_reputation.is_soft_category).
+    -- ------------------------------------------------------------------
+    if config.ip_reputation ~= nil and type(config.ip_reputation) ~= "table" then
+        return false, "ip_reputation must be a table"
+    end
+    if type(config.ip_reputation) == "table" then
+        local rsw = config.ip_reputation.rule_signal_weights
+        if rsw ~= nil then
+            if type(rsw) ~= "table" then
+                return false, "ip_reputation.rule_signal_weights must be a table"
+            end
+            local ok_wm, wm = pcall(require, "waf-rule-manager")
+            local known = ok_wm and type(wm) == "table" and wm.CATEGORIES or nil
+            for cat, weight in pairs(rsw) do
+                if type(cat) ~= "string" or cat == "" then
+                    return false, "ip_reputation.rule_signal_weights keys must be non-empty strings"
+                end
+                if known and not known[cat] then
+                    return false, "ip_reputation.rule_signal_weights has unknown category '" .. cat .. "'"
+                end
+                local ok_ir, ir = pcall(require, "core.ip_reputation")
+                if ok_ir and ir.is_hard_attack_category
+                        and ir.is_hard_attack_category(cat) then
+                    return false, "ip_reputation.rule_signal_weights cannot exempt "
+                        .. "hard attack category '" .. cat .. "'"
+                end
+                if type(weight) ~= "number" or weight ~= weight or weight < 1 or weight > 100 then
+                    return false, "ip_reputation.rule_signal_weights['" .. cat
+                        .. "'] must be a number between 1 and 100"
+                end
+            end
+        end
+
+        -- ------------------------------------------------------------------
+        -- crawler_verify / allowed_ai_crawlers: dynamic vendor maps and UA
+        -- claims must have a usable shape. Runtime assumes domains is a list
+        -- and ua_pattern a string; reject the malformed shape at save time.
+        -- ------------------------------------------------------------------
+        local function validate_vendor_map(map, path)
+            if map == nil then return true end
+            if type(map) ~= "table" then
+                return false, path .. " must be a table"
+            end
+            for key, v in pairs(map) do
+                if type(key) ~= "string" or key == "" then
+                    return false, path .. " keys must be non-empty strings"
+                end
+                if type(v) ~= "table" then
+                    return false, path .. "." .. key .. " must be a table"
+                end
+                if v.enabled ~= nil and type(v.enabled) ~= "boolean" then
+                    return false, path .. "." .. key .. ".enabled must be a boolean"
+                end
+                if v.ua_pattern ~= nil and (type(v.ua_pattern) ~= "string" or v.ua_pattern == "") then
+                    return false, path .. "." .. key .. ".ua_pattern must be a non-empty string"
+                end
+                if v.domains ~= nil then
+                    if type(v.domains) ~= "table" then
+                        return false, path .. "." .. key .. ".domains must be an array"
+                    end
+                    for i, d in ipairs(v.domains) do
+                        if type(d) ~= "string" or d == "" then
+                            return false, path .. "." .. key .. ".domains[" .. i
+                                .. "] must be a non-empty string"
+                        end
+                    end
+                end
+                if v.require_forward_confirm ~= nil
+                        and type(v.require_forward_confirm) ~= "boolean" then
+                    return false, path .. "." .. key
+                        .. ".require_forward_confirm must be a boolean"
+                end
+            end
+            return true
+        end
+
+        local cv = config.ip_reputation.crawler_verify
+        if cv ~= nil then
+            if type(cv) ~= "table" then
+                return false, "ip_reputation.crawler_verify must be a table"
+            end
+            if cv.enabled ~= nil and type(cv.enabled) ~= "boolean" then
+                return false, "ip_reputation.crawler_verify.enabled must be a boolean"
+            end
+            if cv.resolvers ~= nil then
+                if type(cv.resolvers) ~= "table" then
+                    return false, "ip_reputation.crawler_verify.resolvers must be an array"
+                end
+                for i, ns in ipairs(cv.resolvers) do
+                    if type(ns) ~= "string" or not helpers.is_valid_ip(ns) then
+                        return false, "ip_reputation.crawler_verify.resolvers[" .. i
+                            .. "] must be a valid IP address"
+                    end
+                end
+            end
+            for _, field in ipairs({ "min_agreement", "timeout_ms", "verify_ttl_pass",
+                    "verify_ttl_fail", "rate_limit_per_minute" }) do
+                local v = cv[field]
+                if v ~= nil and type(v) ~= "number" then
+                    return false, "ip_reputation.crawler_verify." .. field .. " must be numeric"
+                end
+            end
+            local ok_v, verr = validate_vendor_map(cv.vendors,
+                "ip_reputation.crawler_verify.vendors")
+            if not ok_v then return false, verr end
+        end
+
+        local ai = config.ip_reputation.allowed_ai_crawlers
+        if ai ~= nil then
+            if type(ai) ~= "table" then
+                return false, "ip_reputation.allowed_ai_crawlers must be an array"
+            end
+            local map = {}
+            for i, item in ipairs(ai) do
+                if type(item) ~= "table" then
+                    return false, "ip_reputation.allowed_ai_crawlers[" .. i .. "] must be a table"
+                end
+                if type(item.key) ~= "string" or item.key == "" then
+                    return false, "ip_reputation.allowed_ai_crawlers[" .. i
+                        .. "].key must be a non-empty string"
+                end
+                if map[item.key] then
+                    return false, "ip_reputation.allowed_ai_crawlers has duplicate key '"
+                        .. item.key .. "'"
+                end
+                map[item.key] = true
+                if type(item.ua_pattern) ~= "string" or item.ua_pattern == "" then
+                    return false, "ip_reputation.allowed_ai_crawlers[" .. i
+                        .. "].ua_pattern must be a non-empty string"
+                end
+                if type(item.domains) ~= "table" then
+                    return false, "ip_reputation.allowed_ai_crawlers[" .. i
+                        .. "].domains must be an array"
+                end
+                for j, d in ipairs(item.domains) do
+                    if type(d) ~= "string" or d == "" then
+                        return false, "ip_reputation.allowed_ai_crawlers[" .. i
+                            .. "].domains[" .. j .. "] must be a non-empty string"
+                    end
+                end
+                if item.enabled ~= nil and type(item.enabled) ~= "boolean" then
+                    return false, "ip_reputation.allowed_ai_crawlers[" .. i
+                        .. "].enabled must be a boolean"
+                end
+                if item.require_forward_confirm ~= nil
+                        and type(item.require_forward_confirm) ~= "boolean" then
+                    return false, "ip_reputation.allowed_ai_crawlers[" .. i
+                        .. "].require_forward_confirm must be a boolean"
+                end
+            end
+        end
+    end
+
+    -- ------------------------------------------------------------------
+    -- mysql_monitor: opt-in, so the section may be absent; when present its
+    -- shape must be strict. Table names are identifiers, not free SQL: they
+    -- are validated here instead of being quoted with Lua's %q (which is not
+    -- MySQL escaping and changes meaning under ANSI_QUOTES/NO_BACKSLASH_ESCAPES).
+    -- ------------------------------------------------------------------
+    local mm = config.mysql_monitor
+    if mm ~= nil then
+        if type(mm) ~= "table" then
+            return false, "mysql_monitor must be a table"
+        end
+        if mm.enabled ~= nil and type(mm.enabled) ~= "boolean" then
+            return false, "mysql_monitor.enabled must be a boolean"
+        end
+        if mm.cnf ~= nil then
+            if type(mm.cnf) ~= "string" or mm.cnf == "" or mm.cnf:sub(1, 1) ~= "/" then
+                return false, "mysql_monitor.cnf must be an absolute path"
+            end
+            if mm.cnf:find("[\r\n%z]") then
+                return false, "mysql_monitor.cnf contains invalid characters"
+            end
+        end
+        if mm.top_queries ~= nil
+                and (type(mm.top_queries) ~= "number" or math.floor(mm.top_queries) ~= mm.top_queries) then
+            return false, "mysql_monitor.top_queries must be an integer"
+        end
+        if mm.tables ~= nil then
+            if type(mm.tables) ~= "table" then
+                return false, "mysql_monitor.tables must be a table"
+            end
+            local function valid_identifier(s)
+                return type(s) == "string" and #s >= 1 and #s <= 64
+                    and s:match("^[%w_$]+$") ~= nil
+            end
+            for db, list in pairs(mm.tables) do
+                if not valid_identifier(db) then
+                    return false, "mysql_monitor.tables has invalid database name: "
+                        .. tostring(db)
+                end
+                if type(list) ~= "table" then
+                    return false, "mysql_monitor.tables['" .. db .. "'] must be an array"
+                end
+                for i, t in ipairs(list) do
+                    if not valid_identifier(t) then
+                        return false, "mysql_monitor.tables['" .. db .. "'][" .. i
+                            .. "] is not a valid table identifier"
+                    end
                 end
             end
         end

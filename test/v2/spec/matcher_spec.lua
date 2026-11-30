@@ -18,15 +18,33 @@ describe("Matcher registry", function()
         assert.is_true(matcher.test({ test = {} }, ctx))
     end)
 
-    it("returns true for empty matcher", function()
+    it("returns false for an empty matcher (never match-all)", function()
+        -- An empty matcher used to mean "match everything", turning a
+        -- half-filled block rule into a global block. Runtime must fail closed.
         local ctx = { request = {}, match_cache = {}, match_cache_size = 0 }
-        assert.is_true(matcher.test({}, ctx))
-        assert.is_true(matcher.test(nil, ctx))
+        assert.is_false(matcher.test({}, ctx))
+        assert.is_false(matcher.test(nil, ctx))
+    end)
+
+    it("does not match when a handler raises", function()
+        matcher.register("boom", function() error("handler failed") end)
+        local ctx = { request = {}, match_cache = {}, match_cache_size = 0 }
+        assert.is_false(matcher.test({ boom = {} }, ctx))
     end)
 
     it("returns false for unknown condition type", function()
         local ctx = { request = {}, match_cache = {}, match_cache_size = 0 }
         assert.is_false(matcher.test({ unknown_type = {} }, ctx))
+    end)
+
+    it("never treats an empty Composite as match-all", function()
+        local composite = require "matcher.composite"
+        local ctx = { request = {}, match_cache = {}, match_cache_size = 0 }
+        for _, op in ipairs({ "AND", "OR", "NOT" }) do
+            assert.is_false(composite.test({ operator = op, conditions = {} }, ctx),
+                "empty " .. op .. " must not match")
+        end
+        assert.is_false(composite.test({ operator = "AND" }, ctx))
     end)
 end)
 

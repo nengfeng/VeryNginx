@@ -51,9 +51,9 @@ def ensure_session_secret(config_json):
     someone edited config.json by hand.
 
     The key is injected textually rather than through a JSON parse/dump:
-    install.py supports Python 2.7 as well as 3.x, and rewriting the whole
-    file through a json module would reformat it and drop key order on a file
-    the operator may have already edited by hand.
+    rewriting the whole file through a json module would reformat it and drop
+    key order on a file the operator may have already edited by hand. This
+    installer is Python 3 only (the file already uses open(..., encoding=)).
 
     Only an ABSENT or empty value is filled in: an existing secret is never
     overwritten (a re-install must not invalidate live sessions).
@@ -81,8 +81,14 @@ def ensure_session_secret(config_json):
                 r'\1\n  "security": {"session_secret": "%s"},' % secret,
                 cfg_text, count=1)
         if n:
-            with open(config_json, 'w', encoding='utf-8') as f:
+            # Atomic replace: a crash mid-write must not truncate the config
+            # that the panel boots from.
+            tmp_path = config_json + '.secret.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
                 f.write(new_text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, config_json)
             print('### generated security.session_secret in config.json')
             return "INJECTED"
         # A config we cannot rewrite is reported, not silently ignored: the
@@ -193,8 +199,37 @@ def install_openresty():
     exec_sys_cmd('make install')
 
 # ---------------------------------------------------------------------------
-# Install / Update VeryNginx
+# Copy the source tree without ever overwriting runtime state.
+#
+# The old `cp -r -f ./verynginx/. VN_PREFIX/` copied configs/config.json (and
+# other runtime JSON) straight from a developer checkout over the live install.
+# Those files are gitignored, so nothing in the repository notices: a local
+# config carrying another site's GeoIP keys, session secret or admin hash was
+# installed verbatim. Only shipped templates (.default.json) and the git
+# keepfiles are copied from configs/; every runtime file is preserved.
 # ---------------------------------------------------------------------------
+
+def _should_copy(rel_path):
+    if not rel_path.startswith('configs/'):
+        return True
+    base = os.path.basename(rel_path)
+    if base.endswith('.default.json'):
+        return True
+    return base in ('.gitignore', '.gitkeep')
+
+def copy_verynginx_tree(src, dst):
+    for root, _dirs, files in os.walk(src):
+        rel_root = os.path.relpath(root, src)
+        target_dir = dst if rel_root == '.' else os.path.join(dst, rel_root)
+        if not os.path.isdir(target_dir):
+            os.makedirs(target_dir)
+        for name in files:
+            rel = name if rel_root == '.' else os.path.join(rel_root, name)
+            rel = rel.replace(os.sep, '/')
+            if not _should_copy(rel):
+                print('### preserving runtime file: ' + rel)
+                continue
+            shutil.copy2(os.path.join(root, name), os.path.join(target_dir, name))
 
 def install_verynginx():
     print('### copy VeryNginx files ...')
@@ -203,8 +238,8 @@ def install_verynginx():
     if os.path.exists(VN_PREFIX + '/') == False:
         exec_sys_cmd('mkdir -p ' + shell_quote(VN_PREFIX))
 
-    # Copy v2 source code (configs/config.json is gitignored, not overwritten)
-    exec_sys_cmd('cp -r -f ./verynginx/. ' + shell_quote(VN_PREFIX + '/'))
+    # Copy v2 source code; runtime files under configs/ are preserved.
+    copy_verynginx_tree('./verynginx', VN_PREFIX)
     verify_dashboard_sri()
 
     # Fix hardcoded /opt/verynginx paths if prefix is custom

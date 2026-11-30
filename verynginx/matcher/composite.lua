@@ -4,7 +4,10 @@ local matcher = require "matcher.init"
 function _M.test(condition, ctx)
     local op = condition.operator
     local sub = condition.conditions
-    if not sub or #sub == 0 then return true end
+    -- An empty Composite cannot match anything. Returning true here made an
+    -- empty AND (or an unknown operator) a match-all condition, so a rule
+    -- built from a half-filled template blocked every request.
+    if type(sub) ~= "table" or #sub == 0 then return false end
     if op == "AND" then
         for _, m in ipairs(sub) do
             if not matcher.test(m, ctx) then return false end
