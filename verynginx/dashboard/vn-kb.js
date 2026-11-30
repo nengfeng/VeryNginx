@@ -540,7 +540,7 @@
         kb.mode = kbForm.mode;
         kb.topology = kbForm.topology || 'unknown';
         kb.protected_addresses = kbForm.protected_addresses_str.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
-        kb.protected_ports = kbForm.protected_ports_str.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+        kb.protected_ports = kbForm.protected_ports_str.split(',').map(function(s) { return s.trim(); }).filter(Boolean).map(function(s) { return Number(s); });
         kb.scanner = Object.assign({}, kb.scanner || {}, { enabled: !!kbForm.scanner_enabled });
         kb.cc = Object.assign({}, kb.cc || {}, {
           enabled: !!kbForm.cc_enabled,

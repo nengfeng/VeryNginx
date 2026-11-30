@@ -1667,6 +1667,25 @@ local function decode_json(data)
     return result
 end
 
+-- Shipped defaults for the boot-time fallback: decode
+-- configs/config.default.json; when it is missing or invalid, use pure
+-- schema defaults (an empty table lets normalize_defaults fill in every
+-- field). The operator's on-disk file is intentionally left untouched so
+-- it remains recoverable — same policy as the corrupt-file boot path.
+local function load_shipped_defaults()
+    local default_path = config_default_json_path()
+    local f = io.open(default_path, "r")
+    if f then
+        local d = f:read("*all")
+        f:close()
+        local t = decode_json(d)
+        if type(t) == "table" then
+            return t
+        end
+    end
+    return {}
+end
+
 -- Empty Lua tables are ambiguous in JSON: dkjson encodes them as `[]`, so a
 -- single GET/POST /config round-trip turns every empty dict-shaped section
 -- into an array — after which dict lookups (config.backend_upstream[name],
@@ -1916,14 +1935,48 @@ local function load_from_file_unprotected()
     expand_matcher_json(config)
     local ok, err_or_normalized = validate_config(config)
     if not ok then
-        ngx.log(ngx.ERR, "config validation failed: ", err_or_normalized)
-        return false
+        if _M.local_hash ~= nil then
+            -- Subsequent reload: retain the last-known-good in-memory
+            -- config and leave the file untouched for repair.
+            ngx.log(ngx.ERR, "config validation failed: ", err_or_normalized,
+                    " — retaining last-known-good config")
+            return false
+        end
+        -- First load in this process: there is no last-known-good to
+        -- retain, and an empty config store would nil-index-crash every
+        -- action (500 on all requests). Boot with the shipped defaults
+        -- in-memory only — same policy as the corrupt-file boot; the
+        -- operator's file stays on disk for repair.
+        ngx.log(ngx.ERR, "config validation failed: ", err_or_normalized,
+                " — no last-known-good config; booting with shipped defaults in-memory (file left untouched)")
+        config = load_shipped_defaults()
+        expand_matcher_json(config)
     end
 
     local normalized, normalize_errors = normalize_defaults(config, _M.schema)
     if #normalize_errors > 0 then
-        ngx.log(ngx.ERR, "config normalization failed: ", table.concat(normalize_errors, "; "))
-        return false
+        if _M.local_hash ~= nil then
+            -- Subsequent reload: retain the last-known-good in-memory
+            -- config and leave the file untouched for repair.
+            ngx.log(ngx.ERR, "config normalization failed: ",
+                    table.concat(normalize_errors, "; "),
+                    " — retaining last-known-good config")
+            return false
+        end
+        -- First load, no last-known-good: boot with pure schema defaults
+        -- in-memory only so the service keeps serving (auth fails closed).
+        ngx.log(ngx.ERR, "config normalization failed: ",
+                table.concat(normalize_errors, "; "),
+                " — no last-known-good config; booting with pure schema defaults in-memory (file left untouched)")
+        local pure_defaults, pure_errors = normalize_defaults({}, _M.schema)
+        if #pure_errors > 0 then
+            -- The schema's own defaults must never fail normalization;
+            -- reaching here is a schema bug. Stay down and say so.
+            ngx.log(ngx.ERR, "schema defaults failed normalization: ",
+                    table.concat(pure_errors, "; "))
+            return false
+        end
+        normalized = pure_defaults
     end
     local compiled = compile_runtime_snapshot(normalized)
     set_config_store(compiled)

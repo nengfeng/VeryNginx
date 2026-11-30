@@ -27,6 +27,24 @@ local function is_array(t)
     return max_idx == count
 end
 
+-- JSON files (and older dashboard builds) sometimes serialize numbers as
+-- strings (e.g. kernel_ip_blocking.protected_ports saved as ["80"]). A
+-- cleanly-formatted numeric string is coerced instead of hard-failing the
+-- whole config load; anything that does not parse is still rejected.
+-- Returns the number, or nil when the string is not a clean value.
+local function coerce_numeric_string(s, integer_only, path, idx)
+    local n = tonumber(s)
+    if n == nil then return nil end
+    if integer_only and math.floor(n) ~= n then return nil end
+    if type(ngx) == "table" and type(ngx.log) == "function" then
+        local p = tostring(path or "?")
+        if idx then p = p .. "[" .. idx .. "]" end
+        ngx.log(ngx.WARN, "config schema: coerced numeric string '", s,
+                "' to ", tostring(n), " at ", p)
+    end
+    return n
+end
+
 -- ---------------------------------------------------------------------------
 -- Recursively normalize a config subtable against a schema node
 -- ---------------------------------------------------------------------------
@@ -115,6 +133,11 @@ function _M.normalize_node(schema_node, raw_value, opts)
                     val = deep_copy(default)
                 end
             elseif decl_type == "number" or decl_type == "integer" then
+                if type(val) == "string" then
+                    local coerced = coerce_numeric_string(
+                        val, decl_type == "integer", opts.path)
+                    if coerced then val = coerced end
+                end
                 if type(val) ~= "number" then
                     add_err("expected number, got " .. type(val))
                     val = deep_copy(default)
@@ -156,8 +179,19 @@ function _M.normalize_node(schema_node, raw_value, opts)
                         for i, elem in ipairs(val) do
                             if item_type == "string" and type(elem) ~= "string" then
                                 add_err("array[" .. i .. "]: expected string, got " .. type(elem))
-                            elseif item_type == "integer" and (type(elem) ~= "number" or math.floor(elem) ~= elem) then
-                                add_err("array[" .. i .. "]: expected integer, got " .. type(elem))
+                            elseif item_type == "integer" then
+                                if type(elem) == "string" then
+                                    local coerced = coerce_numeric_string(
+                                        elem, true, opts.path, i)
+                                    if coerced then
+                                        val[i] = coerced
+                                    else
+                                        add_err("array[" .. i
+                                                .. "]: expected integer, got string '" .. elem .. "'")
+                                    end
+                                elseif type(elem) ~= "number" or math.floor(elem) ~= elem then
+                                    add_err("array[" .. i .. "]: expected integer, got " .. type(elem))
+                                end
                             end
                         end
                     end
