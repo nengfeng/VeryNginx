@@ -1,5 +1,18 @@
 # VeryNginx v2 升级指南
 
+## 2026-11-30 V2.3.3
+
+热修复：V2.3.2 的 `kernel_ip_blocking` 严格校验导致线上 500。**替换代码、reload 即生效，无需改配置、无需迁移。**
+
+### 修复内容（P0 回归）
+
+- **数值字符串容错**：schema walker 对 `integer`/`number` 叶子字段与 `integer` 数组元素，把格式干净的数字字符串（如 `protected_ports: ["80"]`）强制转换为数值，不再让单个坏类型硬失败整个配置加载；非法值（`"abc"`、`"80.5"`）仍拒绝。旧版本 dashboard 写出的字符串端口配置现在可正常加载。
+- **dashboard 写整型**：kernel IP-blocking 表单保存 `protected_ports` 时写整型而非字符串，新保存的配置类型干净。
+- **首启 fallback**：首次加载（无 last-known-good）时校验/归一化失败，改为**仅内存**使用随发布模板（`config.default.json`，缺失时用纯 schema 默认值）启动，operator 文件保留在盘上待修——与损坏文件启动同策。后续 reload 失败仍保留 last-known-good。空配置存储导致的 `nil` 索引崩溃（全站点 500）不再发生。
+- **升级 pin 前进到 V2.3.3**：`upgrade.sh` 的 `VN_PINNED_COMMIT` 更新；不回退到不含本修复的 V2.3.2 代码。
+
+---
+
 ## 2026-11-30 V2.3.2
 
 本版本是 P0/P1 安全加固批次，**替换代码、重启即生效，无配置迁移**。
