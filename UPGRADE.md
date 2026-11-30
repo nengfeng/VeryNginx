@@ -1,5 +1,44 @@
 # VeryNginx v2 升级指南
 
+## 2026-11-30 V2.3.2
+
+本版本是 P0/P1 安全加固批次，**替换代码、重启即生效，无配置迁移**。
+
+### 配置健壮性（P0）
+
+- `load_from_file` 失败不再中断 `init_by_lua`：`xpcall` 包裹，失败保留 last-known-good 内存配置。
+- `validate_config` 对 `kernel_ip_blocking` / `ip_reputation` 先做类型检查再做跨字段比较，不再因字符串值抛出 Lua 比较错误。
+- 明文 admin `password` 不再落盘；`_M.report` 与 GET/export 对 `password`、`password_hash`、`session_secret`、GeoIP 凭据统一脱敏。
+- 配置写入改为原子：检查短写、`fsync`、`close`、`rename`，备份失败则不发布。
+- `upgrade.sh` 的 `session_secret` backfill 移到 Step 5（恢复配置）之后，改用 JSON 解析 + 原子 `os.replace`；失败显式退出，不再被旧备份覆盖。
+
+### WAF / matcher / filter（P1）
+
+- 空 matcher（`{}`、仅元数据、空 Composite）**不再匹配全部**；保存时即拒绝。
+- matcher handler 调用加 `pcall`，handler 抛错降级为不匹配而非 503。
+- 规则加载失败（shared dict 损坏 / 文件不可读 / 规则集为空）改为 **fail-closed**：`503 + metric`，不再静默放行。
+- `is_crawler_exempt` 复用 `is_soft_category`：只允许数值权重 ≥ 1 的软类目；**硬攻击类目（sqli、xss、rce、lfi、…）永不可被 `rule_signal_weights` 豁免**。
+- `rule_signal_weights` 保存时校验：已知类目、数值 ≥ 1、禁止硬攻击类目。
+
+### IPC / 爬虫防伪 / MySQL（P1）
+
+- IPC 客户端：`do_request` 抛异常时锁仍然释放（finally 语义）；`send` 处理部分写入；短读保护；`close` 加 `pcall`。
+- `ipc_protocol` 的 `json.encode` 加 `pcall`，坏 payload 不再穿透 socket 锁。
+- 爬虫 `crawler_verify`：`timeout_ms`/TTL/rate-limit 数值钳制；resolver 只在实际应答后标记健康；forward-confirm 用 `canonical_ip` 比较（处理 `::ffff:` / IPv6 大小写）；单 resolver 不能单独判 FAKE（≥2 时才要求双票）；`verify_sync` 加 `pcall`。
+- `mysql_monitor`：schema 补齐；`m:query` 加 `pcall`；表名/库名必须匹配 `[A-Za-z0-9_$]+`，不再用 Lua `%q`（非 MySQL 转义）；`cnf` 必须绝对路径；注释截断不再破坏密码中的 `#`；暴露 `_M.close()`。
+
+### 安装器（P1）
+
+- `install.py`：不再用 `cp -r -f` 覆盖 `configs/config.json` 等 runtime 文件；`session_secret` 写入改为原子（temp + `fsync` + `rename`）。
+- `install-lnmp.sh`：`session_secret` backfill 独立为 `ensure_session_secret`，不再与 admin early-return 耦合；已有密码 hash 也能补 secret。
+
+### CI 门禁
+
+- 新增：`install_helper_contract_test`、`install_vhost_patch_test`、`factory_rules_battery` 进 CI。
+- `go vet` 加入 helper-tests job；`go test` 改为 `-count=1`。
+
+---
+
 ## 2026-11-19 V2.3.1
 
 本版本是配置并发保护 + 安装安全加固的维护版本，无配置迁移，替换代码、重启即生效。

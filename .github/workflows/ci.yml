@@ -56,6 +56,14 @@ jobs:
         # (it must be per-installation), so both install paths have to
         # generate one — a panel without it cannot log in at all.
         run: python3 test/v2/install_session_secret_test.py
+      - name: Check install helper contract
+        run: python3 test/v2/install_helper_contract_test.py
+      - name: Check install vhost patch
+        run: python3 test/v2/install_vhost_patch_test.py
+      - name: Factory rules battery
+        # The WAF rule set is a security baseline; a regression in any rule's
+        # pattern, action, or priority must be caught before it ships.
+        run: python3 test/v2/factory_rules_battery.py
 
   helper-tests:
     runs-on: ubuntu-latest
@@ -64,12 +72,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.21'
+      - name: Vet firewall helper
+        working-directory: helper
+        run: go vet ./...
       - name: Run firewall helper tests
         working-directory: helper
         # E2E=1 is intentionally absent: those cases need nftables
         # CAP_NET_ADMIN. The unit suites set VN_HELPER_SKIP_NFT=1 themselves
         # and exercise the mock backend.
-        run: go test -v ./...
+        run: go test -count=1 -v ./...
 
   integration-tests:
     runs-on: ubuntu-latest
