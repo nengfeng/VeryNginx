@@ -113,10 +113,10 @@ A powerful, extensible WAF (Web Application Firewall), reverse proxy, and reques
 
 ```bash
 # Install (OpenResty + VeryNginx)
-python install.py install
+python3 install.py install
 
 # Set admin password
-python install.py hash-password your_password
+python3 install.py hash-password your_password
 
 # Start
 /opt/verynginx/openresty/nginx/sbin/nginx

@@ -439,7 +439,7 @@ function _M.get_body_args(ctx)
         return nil
     end
 
-    local args, err = ngx.req.get_post_args(config.body.max_args or 100)
+    local args, err = ngx.req.get_post_args(config.body.max_args or 1000)
     if err then
         ctx.request._body_error = err
     end
@@ -646,10 +646,8 @@ return _M
 
 **`Args` matcher 的 `on_body_error` 语义**：
 - 可选值：`"match"`、`"skip"`、`"fail_closed"`
-- 优先级：`condition.on_body_error` > `config.body.on_error` > 默认 `"skip"`
-- `"match"` 表示 body 读取失败时该条件视为匹配，通常配合 block 规则使用
-- `"skip"` 表示跳过 body 参数匹配，只保留 URI 参数匹配结果
-- `"fail_closed"` 表示按匹配处理，让 WAF/限流等规则可以拒绝请求
+- **每条件**（仅当该 Args 条件显式设置 `on_body_error` 时）：`"match"`/`"fail_closed"` 表示 body/args 不可检查时该条件**视为匹配**（fail-closed，通常配合 block 规则）；`"skip"` 表示视为**不匹配**（fail-open）。条件未显式设置时，不可检查一律返回不匹配。
+- **全局 `config.body.on_error` 不再扇出到各 Args 条件**（早期扇出会 masquerade 成排序靠前的规则认领命中，把大合法上传 403）：不可检查请求由 `plugin/filter` 记录**一条**合成命中 `vn_body_uninspectable` 并遵循全局策略——`fail_closed` 阻断可疑原因（args 溢出/解析失败；**大 body 永不因"大"被 403**）、`skip` 静默放行、`log`/`match`/未设 记录观察命中后放行（**`match` 是 `log` 的历史兼容别名，观测语义，不阻断**）。
 - 配置保存阶段必须拒绝其他取值
 
 ---
@@ -1950,7 +1948,7 @@ v2 使用全新配置结构，不提供旧配置自动转换。配置必须先�
     },
     "body": {
         "max_size": 1048576,
-        "max_args": 100,
+        "max_args": 1000,
         "on_error": "fail_closed"
     },
     "plugin": {

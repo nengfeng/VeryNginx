@@ -505,10 +505,10 @@ window.VN.modules['vnwaf'] = function createvnwafModule(shared) {
 
 | 动作 | 作用域 | 用途 |
 |------|--------|------|
-| `view('name', value)` | **shared 注册表 + Vue render scope** | 模板实际引用的绑定（349 个） |
+| `view('name', value)` | **shared 注册表 + Vue render scope** | 模板实际引用的绑定（423 个） |
 | `ctx('name', value)` | 仅 shared 注册表 | 跨模块内部共享，不进 render scope（如 `loadWafData`、`kbBucketHistory`） |
 
-**为什么分两种**：曾经 302 个导出全堆进 `setup()` 返回的 render scope，模板只需 275 个，其余 27 个纯内部值造成全局命名污染与未来碰撞隐患。现在 view 集合与模板绑定**严格相等**，由 `test/v2/dashboard_bindings.js`（静态提取模板绑定，零依赖）驱动两个 CI gate 校验：
+**为什么分两种**：曾经 302 个导出全堆进 `setup()` 返回的 render scope，模板只需 275 个，其余 27 个纯内部值造成全局命名污染与未来碰撞隐患（302/275/27 为当时切分时的数量；现规模已增长到 423 个 view 绑定、跨 9 个模块）。现在 view 集合与模板绑定**严格相等**，由 `test/v2/dashboard_bindings.js`（静态提取模板绑定，零依赖）驱动两个 CI gate 校验：
 - `check_bindings.js`：模板引用了但未 `view()` → 报错；`view()` 了但模板未引用 → 报错（死导出）。
 - `dashboard_init_check.js`：真实执行 app.js 接线，断言 `setup()` 返回集合 == 模板绑定集合、工厂初始化不抛错、watch 源不为 undefined、无重复 `view()/ctx()`。
 
@@ -635,8 +635,15 @@ WAF 面板的子页签切换通过 `wafTab` ref 控制。新增 tab 时：
 ### 9.1 GitHub Actions
 
 ```
-lint → unit-tests → integration-tests → performance-baseline
+lint ──────┐
+unit-tests ─┤
+helper-tests ─┤→ integration-tests → performance-baseline
+helper-e2e（并行，特权容器跑真实 nftables）
 ```
+
+- `unit-tests` 现含：busted spec（带 helper）→ busted phase0（不带 helper）→ install 三项测试 → factory battery → `node test/v2/matcher_builder_test.js` → `luajit test/v2/ja4_golden.lua`（需 luajit，FFI 门禁）。
+- `helper-tests`：`go vet` + `go test -count=1 -v`（单元，自设 `VN_HELPER_SKIP_NFT=1`）+ `gofmt -l` 空 + `go mod tidy` no-op diff + `go mod verify`。
+- `helper-e2e`：`TestHelperE2E` 在特权 docker 容器里对真实 nftables 跑（CAP_NET_ADMIN + `/usr/sbin/nft`），与单元 job 隔离——内核模块故障不应挡单元套件。
 
 ### 9.2 Docker Compose 启动失败
 
@@ -647,8 +654,8 @@ docker compose up -d --wait || (docker compose logs verynginx 2>&1 && exit 1)
 
 ### 9.3 测试脚本位置与运行方式
 
-- 单元测试：`test/v2/phase0/*.spec.lua`（_kernel_blocking 相关的 phase0 集成测试）
-- 遗留单元测试：`test/v2/spec/*.spec.lua`（_v1 模块，部分已迁移至 phase0）
+- 单元测试：`test/v2/phase0/*_spec.lua`（_kernel_blocking 相关的 phase0 集成测试）
+- 遗留单元测试：`test/v2/spec/*_spec.lua`（_v1 模块，部分已迁移至 phase0）
 - 集成测试：`test/v2/test_integration.py`
 - Docker Compose：`test/v2/docker-compose.yml`
 
@@ -676,7 +683,7 @@ busted --lpath='./verynginx/?.lua;./verynginx/lua_script/?.lua;./verynginx/lua_s
 > phase0 中真实存在的唯一历史 bug 曾在 `ipc_spec.lua`：mock socket 用了
 > `settimeouts`/`receiveany` 而 `ipc_client.lua` 用的是真实 API
 > `settimeout`（单数）/`receive(n)` —— 已修复，mock 现改为字节流 `receive(n)`。
-> CI 只跑 spec 套件（带 helper），phase0 需在本地单独运行。
+> CI 的 unit-tests job 依序跑 spec（带 helper）与 phase0（不带 helper）两套，外加 install/factory/matcher-builder/ja4 门禁，与 §9.1 一致。
 
 ### 9.4 单元测试覆盖（phase0）
 
@@ -808,7 +815,7 @@ Lua 中 `""` 为真值——`if not secret` 拦不住空串，HMAC("") 可离线
 > - **出厂模板永不携带密钥**；生成是安装期的责任。
 > - **已存在非空值时绝不覆盖**（重装/升级不得作废在线会话）。
 > - 改这两条路径时，`test/v2/install_session_secret_test.py` 是门禁（已进 CI），它直接调用 `install.py` 的 `ensure_session_secret()` 并抽取 `upgrade.sh` 里内嵌的片段跑真实 config——**不要把逻辑复制进测试**，会漂移。
-> - install.py 支持 Python 2.7，故该逻辑**不依赖 `json`/`secrets` 模块**（`secrets` 是 3.6+），改为文本注入 + `os.urandom`。
+> - install.py 是 **Python 3 only**（脚本内 `open(..., encoding=)` 即 py3 语义），故 `ensure_session_secret` 逻辑**不依赖 `json`/`secrets` 模块**（`secrets` 是 3.6+），改为文本注入 + `os.urandom`。
 
 ### 10.15 base_uri '/' 边界
 
@@ -900,7 +907,7 @@ systemctl enable --now firewall-helper.socket
 
 ### 11.6 测试
 
-CI 的 `helper-tests` job 跑 `go test ./...`（不带 E2E；各测试自设 `VN_HELPER_SKIP_NFT=1`）。注意 `FlushOwned("all"/"detach")` 分支必须检查 skip 环境变量（与 "auto" 分支一致），否则无 nft 的机器（任何非 Linux 开发机/CI）上该测试必挂。
+CI 的 `helper-tests` job 跑 `go vet` + `go test -count=1 -v ./...`（不带 E2E；各测试自设 `VN_HELPER_SKIP_NFT=1`），外加 `gofmt -l` 必须为空、`go mod tidy` no-op diff（模块无外部依赖，出现 require() 即供应链红旗）、`go mod verify`。`helper-e2e` job 在特权容器里对真实 nftables 跑 `TestHelperE2E`（CAP_NET_ADMIN + `/usr/sbin/nft`），与单元 job 隔离。注意 `FlushOwned("all"/"detach")` 分支必须检查 skip 环境变量（与 "auto" 分支一致），否则无 nft 的机器（任何非 Linux 开发机/CI）上该测试必挂。
 ```bash
 # 单元 + e2e (需要 CAP_NET_ADMIN)
 cd helper && E2E=1 go test -v
@@ -1119,6 +1126,6 @@ test/
 - **验证脚本绝不能对生产路径调用会落盘的函数**（2026-11-16 实测事故）：`core/config.lua` 的 `MODULE_ROOT` 由**模块文件自身路径**推导（`debug.getinfo`），所以 `package.path` 指向 `/opt/verynginx` 时 `require "core.config"` 拿到的就是**生产那份**——用它做 `config.save()` 验证会直接覆写 `/opt/verynginx/configs/config.json`（admin、session_secret、rule 全部清空）。正确做法：
   - 只读验证（解析、转义、格式化）可以加载生产模块，但**不得调用任何写盘函数**（`config.save` / `config.atomic_mutate` / `config.rollback`）。
   - 需要写盘验证时，把 `core/`（及依赖）**复制到临时目录**再加载——`MODULE_ROOT` 随之指向临时目录，配置读写的都是副本。
-  - 事故处置：`core/config.lua` 的 `make_backup()` 会在每次保存前把旧配置写进 `configs/backups/config.<ts>.json`，**那是唯一的恢复来源**；恢复后要 `chown`/`chmod` 回 `www:www` + `640`（`configs/` 的权限契约见 install.py 的 chmod 段）。
+  - 事故处置：`core/config.lua` 的 `make_backup()` 会在每次保存前把旧配置写进 `configs/backups/config.<ts>.json`，**那是唯一的恢复来源**；恢复后要 `chown`/`chmod` 回**web 属主** + `640`（`configs/` 的权限契约：目录 `750`、文件 `640`；属主按安装器而定——`install.py` 烘焙为 `nginx:nginx`，`install-lnmp.sh` 用检测到的 web 用户，LNMP 主机常见 `www:www`）。
   - 教训：**"用真实模块做真实验证"是对的，但"真实模块"必须指向隔离副本**——真实 ≠ 生产。
 

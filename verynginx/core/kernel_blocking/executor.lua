@@ -7,8 +7,12 @@
 --
 --             Selection logic (mode-aware):
 --               mode="enforce" → always use ipc_executor (real writes).
---                                  Falls back to mock if IPC unavailable (fail-open).
---               mode="observe" + shadow=true → use ipc_executor (dry-run with real reads)
+--                                  If the IPC adapter cannot load, fail CLOSED
+--                                  (unavailable_executor: every mutating call
+--                                  errors out — never pretend the kernel was
+--                                  written; NOT the mock executor).
+--               mode="observe" + shadow=true → use ipc_executor (dry-run with real reads),
+--                                  falling back to mock with a WARN if IPC is unavailable
 --               mode="observe" + shadow=false → use mock_executor (Phase 2 dry-run)
 
 local _M = {}

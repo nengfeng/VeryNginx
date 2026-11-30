@@ -5,7 +5,7 @@
 | 依赖 | 最低版本 | 说明 |
 |---|---|---|
 | Linux / macOS | — | 生产环境推荐 Linux |
-| Python | 2.7+ / 3.x | 用于 `install.py` 脚本 |
+| Python | 3.x（仅 3；脚本使用 `open(..., encoding=)`，不支持 Python 2） | 用于 `install.py` 脚本 |
 | GCC / Make | — | 编译 OpenResty 时需要 |
 | PCRE, OpenSSL, zlib 开发库 | — | 编译 OpenResty 时需要 |
 | LuaJIT | 2.1 | OpenResty 内置；手动安装时需单独编译 |
@@ -24,14 +24,14 @@ git clone https://github.com/nengfeng/VeryNginx.git
 cd VeryNginx
 
 # 2. 一键安装（OpenResty + VeryNginx），默认安装到 /opt/verynginx/
-python install.py install
+python3 install.py install
 
 # 可指定自定义安装路径：
-# python install.py --prefix /opt/custom-path install
+# python3 install.py --prefix /opt/custom-path install
 ```
 
 # 3. 设置管理员密码
-python install.py hash-password your_password
+python3 install.py hash-password your_password
 ```
 
 复制输出的 `password_hash`，编辑 `/opt/verynginx/configs/config.json`，填入 `admin[0].password_hash` 字段。
@@ -93,10 +93,15 @@ cp -r verynginx/. /opt/verynginx/
 # 3. 初始化配置
 cp verynginx/configs/config.default.json /opt/verynginx/configs/config.json
 mkdir -p /opt/verynginx/configs/backups
-chmod -R 755 /opt/verynginx/configs
+# 权限契约（与 install.py 一致）：configs/ 存 session_secret 与 admin 密码哈希，
+# 必须 chown 给 web 属主（nginx worker 所属用户），目录 750、文件 640，
+# 755 会让任意本地用户离线伪造 admin 会话
+chown -R nginx:nginx /opt/verynginx/configs
+chmod 750 /opt/verynginx/configs
+find /opt/verynginx/configs -type f -exec chmod 640 {} +
 
 # 4. 设置密码
-python install.py hash-password your_password
+python3 install.py hash-password your_password
 # 复制输出，填入 config.json 的 admin[0].password_hash
 
 # 5. 编辑 OpenResty nginx.conf，加入以下三个 include
@@ -139,7 +144,7 @@ export LUAJIT_INC=/usr/local/include/luajit-2.1
 
 ```bash
 # 下载 nginx
-curl -L https://nginx.org/download/nginx-1.30.7.tar.gz -o nginx.tar.gz
+curl -L https://nginx.org/download/nginx-1.30.8.tar.gz -o nginx.tar.gz
 tar -xzf nginx.tar.gz
 
 # 下载 lua-nginx-module（0.10.32 提供 ssl_client_hello_by_lua* 等 JA4 所需接口）
@@ -151,7 +156,7 @@ curl -L https://github.com/vision5/ngx_devel_kit/archive/refs/tags/v0.3.3.tar.gz
 tar -xzf ndk.tar.gz
 
 # 配置并编译
-cd nginx-1.30.7
+cd nginx-1.30.8
 export LUAJIT_LIB=/usr/local/lib
 export LUAJIT_INC=/usr/local/include/luajit-2.1
 
@@ -187,15 +192,20 @@ cd VeryNginx
 cp -r verynginx/. /opt/verynginx/
 cp verynginx/configs/config.default.json /opt/verynginx/configs/config.json
 mkdir -p /opt/verynginx/configs/backups
-chmod -R 755 /opt/verynginx/configs
+# 权限契约（与 install.py 一致）：configs/ 存 session_secret 与 admin 密码哈希，
+# chown 给 web 属主（nginx worker 所属用户），目录 750、文件 640（勿用 755，
+# 任意本地用户可离线伪造 admin 会话）
+chown -R nginx:nginx /opt/verynginx/configs
+chmod 750 /opt/verynginx/configs
+find /opt/verynginx/configs -type f -exec chmod 640 {} +
 
 # 设置密码
-python install.py hash-password your_password
+python3 install.py hash-password your_password
 ```
 
 ### 3.5 配置 nginx.conf
 
-参考 `/opt/p/VeryNginx/nginx.conf` 或以下模板：
+参考仓库根的 `nginx.conf` 模板（`install.py` 安装时会把它复制到 OpenResty 的 conf 目录）或以下：
 
 ```nginx
 user  nginx;
@@ -269,7 +279,7 @@ docker run -d --name=verynginx \
 | 现象 | 原因 | 解决 |
 |------|------|------|
 | 访问管理面板返回 502 | `lua_package_path` 配置错误 | 检查 `in_external.conf` 中的路径是否与实际安装路径一致 |
-| 登录提示密码无效 | `password_hash` 未设置或格式错误 | 使用 `python install.py hash-password` 重新生成 |
+| 登录提示密码无效 | `password_hash` 未设置或格式错误 | 使用 `python3 install.py hash-password` 重新生成 |
 | Docker 容器启动后无法登录 | 密码是自动生成的随机字符串 | 执行 `docker logs <容器名> 2>&1 \| grep "generated admin password"` 查看密码 |
 | 管理面板返回 404 | nginx.conf 缺少 `include` 指令 | 确认三个 `include`（`in_external.conf` / `in_http_block.conf` / `in_server_block.conf`）都已添加 |
 | 修改配置后不生效 | 配置缓存未刷新 | 执行 `nginx -s reload` 重载配置；Dashboard 修改会自动热重载 |
@@ -346,7 +356,7 @@ python3 /opt/verynginx/tools/inject_tls_fingerprint.py \
 
 ```bash
 cd /path/to/VeryNginx
-python install.py hash-password my_secure_password
+python3 install.py hash-password my_secure_password
 # 输出: p1$12000$<salt>$<hash>
 ```
 
@@ -392,10 +402,10 @@ cd /path/to/VeryNginx
 git pull
 
 # 仅更新 VeryNginx 代码（保留现有配置）
-python install.py update verynginx
+python3 install.py update verynginx
 
 # 更新 OpenResty
-python install.py update openresty
+python3 install.py update openresty
 ```
 
 ---
@@ -407,7 +417,7 @@ python install.py update openresty
 | `lua_package_path` 找不到模块 | 路径配置不对 | 确认 in_external.conf 中的路径与实际安装路径一致 |
 | `proxy_ssl_verify on` 导致上游连接失败 | 自签名证书 | 默认已是 `off`；如需验证请配置 CA 证书 |
 | 管理面板 404 | nginx.conf 未正确 include | 确认三个 include 指令都已添加 |
-| 登录后提示密码无效 | `password_hash` 未设置或格式错误 | 使用 `python install.py hash-password` 重新生成 |
+| 登录后提示密码无效 | `password_hash` 未设置或格式错误 | 使用 `python3 install.py hash-password` 重新生成 |
 | Docker 中无法访问面板 | Docker 端口映射错误 | 确认 `docker run -p` 映射了容器 80 端口 |
 
 ---

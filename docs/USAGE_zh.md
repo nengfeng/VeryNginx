@@ -61,7 +61,7 @@ http://<your-server>/verynginx/index.html
 ### 默认凭据
 
 - 用户名：`verynginx`
-- 密码：首次安装后需通过 `python install.py hash-password` 生成并配置
+- 密码：首次安装后需通过 `python3 install.py hash-password` 生成并配置
 
 ### 面板功能
 
@@ -97,7 +97,7 @@ Matcher 是 VeryNginx 的核心概念，用于匹配 HTTP 请求。一个 Matche
 
 - 当 Matcher 包含多个条件时，请求必须满足**全部**条件才匹配（AND 逻辑）
 - `Composite` Matcher 可实现 `OR`、`NOT` 等复杂逻辑
-- 条件值支持通配符 `*`（匹配任意字符）和 CIDR（IP 段）
+- 条件值支持通配符 `*`（如 Args 参数名匹配）与正则（`≈`/`!≈` 操作符）。**IP matcher 只支持精确 IP**：CIDR（如 `10.0.0.0/8`）在保存时显式拒绝（引擎只做字符串相等，CIDR 值会成为永远不命中的死规则）；IP 段放行/封禁请用 kernel IP-blocking 的 `protected_addresses`/白名单 CIDR 能力
 
 ### 配置示例（JSON）
 
@@ -494,7 +494,7 @@ VeryNginx v2 支持会话（session）认证策略。密码使用 PBKDF2-HMAC-SH
 
 密码哈希生成：
 ```bash
-python install.py hash-password your_secure_password
+python3 install.py hash-password your_secure_password
 ```
 
 ### CSRF 保护
@@ -514,7 +514,7 @@ python install.py hash-password your_secure_password
     "body": {
         "max_size": 1048576,
         "max_field": 1048576,
-        "max_args": 100,
+        "max_args": 1000,
         "on_error": "log",
         "scan_exempt": []
     }
@@ -525,7 +525,7 @@ python install.py hash-password your_secure_password
 - `max_field`：multipart 表单单字段预算（字节），与 `max_size` 解耦、独立调整。
 - `max_args`：最大解析参数数量；超出触发 `args_truncated`（属于可被 `fail_closed` 阻断的可疑原因）。
 - `scan_exempt`：跳过正文扫描的 URI 前缀数组（边界匹配，例如 `"/phpMyAdmin"`）。豁免路径完全不读取、不扫描请求体，也不记录检查命中（属主动排除而非检查失败）；其 URL 查询参数仍照常扫描。
-- `on_error`：正文/参数无法完整检查时的行为（默认 `log`）
+- `on_error`：正文/参数无法完整检查时的行为（可选 `log`/`match`/`skip`/`fail_closed`，默认 `log`）。`match` 是 `log` 的历史兼容别名：二者都只记一条 `vn_body_uninspectable` 观察命中后放行；只有 `fail_closed` 阻断（且仅限 args 溢出/解析失败等可疑原因，大 body 永不因体积被阻断）；`skip` 静默放行不记录。
   - `log`：记录 `vn_body_uninspectable` 命中并放行（默认，灰度友好）
   - `fail_closed`：仅对**可疑原因**（参数溢出、解析失败）阻断；大体积正文（`body_too_large` / `body_truncated`）在任何策略下都只观察、永不阻断
   - `skip`：完全静默，不记录

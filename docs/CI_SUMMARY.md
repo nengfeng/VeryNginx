@@ -1,5 +1,7 @@
 # CI 通过要点总结
 
+> **历史快照**：本文记录某次 CI 调试当时的镜像与结论（如 "OpenResty 1.31.1.1 alpine-fat 不暴露 `ngx.hmac_sha256`"）。当前 OpenResty 版本 pin 以 `install.py` 为准（已升级，`ngx.hmac_sha256` 在现行 OpenResty 中存在，`core/hmac.lua` 保留 FFI 回退仅为兼容旧构建）。读到与源码/CI 冲突处以源码为准。
+
 ## 核心问题链
 
 1. **`ngx.exit()` 被 `pcall` 吞掉** — `plugin.execute_access()` 用 `pcall` 调用路由插件的 `on_access`，而 `api.dispatch()` 用 `ngx.exit()` 终止请求。`pcall` 捕获了 `ngx.exit()` 抛出的 Lua 错误，请求继续执行到 `rule_engine.apply()`，此时 `ctx.action_result` 为 nil → `_no_backend_error()` → 502。

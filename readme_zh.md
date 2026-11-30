@@ -113,10 +113,10 @@
 
 ```bash
 # 一键安装（OpenResty + VeryNginx）
-python install.py install
+python3 install.py install
 
 # 设置管理员密码
-python install.py hash-password your_password
+python3 install.py hash-password your_password
 
 # 启动
 /opt/verynginx/openresty/nginx/sbin/nginx

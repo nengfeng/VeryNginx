@@ -1,6 +1,10 @@
 services:
   verynginx:
-    image: openresty/openresty:alpine-fat
+    # Pinned to the OpenResty release that install.py ships (1.31.8.1).
+    # Do not float on :latest/:alpine-fat — an upstream image rebuild can
+    # change LuaJIT/OpenSSL behavior and silently break the HMAC / JA4
+    # golden gates. Bump deliberately alongside install.py.
+    image: openresty/openresty:1.31.8.1-alpine-fat
     ports:
       - "8080:80"
     volumes:

@@ -360,7 +360,7 @@ _M.register("GET",    "/waf/stats/:id",          handle_waf_rule_stats,     true
 ### Step 11: 完整测试
 
 1. `busted test/v2/` 运行所有单元测试
-2. `python test/v2/test_integration.py` 运行集成测试
+2. `python3 test/v2/test_integration.py` 运行集成测试
 3. Dashboard 手动测试：WAF 页面 → 创建规则 → 测试 → 保存 → 查看统计
 
 ### Step 12: API 文档
