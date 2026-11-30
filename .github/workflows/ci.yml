@@ -18,6 +18,9 @@ jobs:
           luarocks --local install luacheck
           echo "$HOME/.luarocks/bin" >> $GITHUB_PATH
       - name: Lint v2 Lua files
+        # Scope is deliberate: project code only. verynginx/lua_script/ is
+        # vendored third-party and is NOT linted; do not "fix" it by
+        # extending the pattern.
         run: |
           luacheck verynginx/*.lua verynginx/core/ --no-color
           luacheck verynginx/matcher/ --no-color
@@ -64,6 +67,16 @@ jobs:
         # The WAF rule set is a security baseline; a regression in any rule's
         # pattern, action, or priority must be caught before it ships.
         run: python3 test/v2/factory_rules_battery.py
+      - name: Visual matcher builder tests
+        run: node test/v2/matcher_builder_test.js
+      - name: JA4/JA4H golden vectors (LuaJIT FFI)
+        # Pins the vendored lib/resty/ja4{,h}.lua output to FoxIO reference
+        # vectors. Runs under LuaJIT because the gate needs FFI; busted on
+        # system Lua 5.3 cannot.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq luajit
+          luajit test/v2/ja4_golden.lua
 
   helper-tests:
     runs-on: ubuntu-latest
@@ -79,8 +92,42 @@ jobs:
         working-directory: helper
         # E2E=1 is intentionally absent: those cases need nftables
         # CAP_NET_ADMIN. The unit suites set VN_HELPER_SKIP_NFT=1 themselves
-        # and exercise the mock backend.
+        # and exercise the mock backend. See the helper-e2e job.
         run: go test -count=1 -v ./...
+      - name: Check gofmt is clean
+        working-directory: helper
+        run: test -z "$(gofmt -l .)"
+      - name: Check go mod tidy is a no-op
+        # The module has no external dependencies, so go.mod must stay
+        # untouched by tidy; a stray require() is a supply-chain red flag.
+        working-directory: helper
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: Verify module checksums
+        working-directory: helper
+        run: go mod verify
+
+  helper-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run E2E against real nftables (privileged container)
+        # TestHelperE2E drives the actual /usr/sbin/nft backend through the
+        # socket protocol. Needs CAP_NET_ADMIN + nf_tables, so it runs in a
+        # privileged container (GitHub-hosted runners allow it). Kept in its
+        # own job: a broken kernel module must not block the unit suite.
+        run: |
+          docker run --rm --privileged \
+            -v "$PWD/helper:/helper" -w /helper \
+            -e E2E=1 -e VN_HELPER_SKIP_LOCAL_CHECK=1 \
+            golang:1.21 bash -c '
+              set -e
+              apt-get update -qq
+              apt-get install -y -qq nftables >/dev/null
+              command -v /usr/sbin/nft >/dev/null || ln -sf /usr/bin/nft /usr/sbin/nft
+              go test -count=1 -run TestHelperE2E -v .
+            '
 
   integration-tests:
     runs-on: ubuntu-latest
