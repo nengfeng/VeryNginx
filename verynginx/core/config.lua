@@ -49,7 +49,7 @@ _M.schema = {
             default = { session_ttl = 28800, csrf = true, rate_limit = { login = "30/m", config_save = "30/m" } },
             children = {
                 session_ttl = leaf({ type = "integer", default = 28800, min = 60, max = 86400 * 30 }),
-                session_secret = leaf({ type = "string", default = "", min_length = 16 }),
+                session_secret = leaf({ type = "string", default = "", min_len = 16 }),
                 csrf = leaf({ type = "boolean", default = true }),
                 rate_limit = {
                     type = "object",
@@ -659,7 +659,7 @@ local function normalize_defaults(config, schema, opts)
     if not result.version then
         result.version = schema.version
     end
-    return result
+    return result, all_errors
 end
 
 -- ---------------------------------------------------------------------------
@@ -905,11 +905,21 @@ local function validate_config(config)
         return false, "unexpected config version: " .. tostring(config.version)
     end
 
-    -- Admin security check: reject plaintext passwords, require password_hash
-    if config.admin then
+    -- Admin security check: structural type checks come before any indexing;
+    -- plaintext admin passwords are never valid runtime configuration.
+    if config.admin ~= nil and type(config.admin) ~= "table" then
+        return false, "admin must be a table"
+    end
+    if type(config.admin) == "table" then
         for i, a in ipairs(config.admin) do
-            if not a.password_hash or a.password_hash == "" then
-                return false, string.format("admin[%d]: password_hash is required", i)
+            if type(a) ~= "table" then
+                return false, string.format("admin[%d] must be a table", i)
+            end
+            if a.password ~= nil then
+                return false, string.format("admin[%d]: plaintext password is not allowed; use password_hash", i)
+            end
+            if type(a.password_hash) ~= "string" or a.password_hash == "" or a.password_hash == "(redacted)" then
+                return false, string.format("admin[%d]: a real string password_hash is required", i)
             end
         end
     end
@@ -919,7 +929,13 @@ local function validate_config(config)
     -- fails closed on it (api/auth.lua), so it can never sign sessions.
     if config.security and config.security.session_secret ~= nil then
         local ss = config.security.session_secret
-        if type(ss) == "string" and ss ~= "" and ss ~= "(redacted)" and #ss < 16 then
+        if type(ss) ~= "string" then
+            return false, "security.session_secret must be a string"
+        end
+        if ss == "(redacted)" then
+            return false, "security.session_secret redaction sentinel must be restored, never persisted"
+        end
+        if ss ~= "" and #ss < 16 then
             return false, "security.session_secret must be >= 16 chars (got " .. #ss .. ")"
         end
     end
@@ -1020,7 +1036,21 @@ local function validate_config(config)
     -- kernel_ip_blocking: cross-field validation (Design §11.3)
     -- ------------------------------------------------------------------
     local kb = config.kernel_ip_blocking
-    if kb and type(kb) == "table" then
+    if kb ~= nil and type(kb) ~= "table" then
+        return false, "kernel_ip_blocking must be a table"
+    end
+    if type(kb) == "table" then
+        -- Normalize and type-check before ANY cross-field comparison. In
+        -- particular, a string interval/TTL must never reach Lua's `<`.
+        local kb_result = cs.normalize_node(_M.schema.fields.kernel_ip_blocking, kb, {
+            path = "kernel_ip_blocking",
+            reject_unknown = true,
+        })
+        if #kb_result.errors > 0 then
+            return false, table.concat(kb_result.errors, "; ")
+        end
+        kb = kb_result.value
+
         -- interval consistency
         if kb.reconcile_interval and kb.batch_interval then
             if kb.reconcile_interval < kb.batch_interval then
@@ -1046,7 +1076,20 @@ local function validate_config(config)
             end
         end
         if kb.scanner then
-            local flag_dur = (config.ip_reputation and config.ip_reputation.flag_duration) or 600
+            local flag_dur = 600
+            if config.ip_reputation ~= nil and type(config.ip_reputation) ~= "table" then
+                return false, "ip_reputation must be a table"
+            end
+            if type(config.ip_reputation) == "table" then
+                local raw_flag_dur = config.ip_reputation.flag_duration
+                if raw_flag_dur ~= nil then
+                    local numeric_flag_dur = tonumber(raw_flag_dur)
+                    if not numeric_flag_dur then
+                        return false, "ip_reputation.flag_duration must be numeric"
+                    end
+                    flag_dur = numeric_flag_dur
+                end
+            end
             if kb.scanner.max_ttl and kb.scanner.max_ttl < flag_dur then
                 return false, string.format(
                     "kernel_ip_blocking.scanner.max_ttl (%d) must be >= ip_reputation.flag_duration (%d)",
@@ -1500,7 +1543,7 @@ end
 -- ---------------------------------------------------------------------------
 -- Load config from file
 -- ---------------------------------------------------------------------------
-function _M.load_from_file()
+local function load_from_file_unprotected()
     local path = config_json_path()
     local file = io.open(path, "r")
     if not file then
@@ -1550,17 +1593,23 @@ function _M.load_from_file()
     -- bug (pre-bfffa3d) where GET /config redacted the hash and the Dashboard
     -- saved it back — the original hash is unrecoverable, so generate a new one.
     local auto_generated = false
-    if config.admin then
+    if type(config.admin) == "table" then
         local pw_mod = require "core.password_hash"
         for _, a in ipairs(config.admin) do
+            if type(a) ~= "table" then
+                return false
+            end
+            if a.password ~= nil then auto_generated = true end
+            a.password = nil
             if not a.password_hash or a.password_hash == "" or a.password_hash == "(redacted)" then
                 local pw = random.hex(12)
                 a.password_hash = pw_mod.hash(pw)
-                a.password = nil
                 ngx.log(ngx.WARN, "config: generated admin password for '", a.user, "' (check config.json)")
                 auto_generated = true
             end
         end
+    elseif config.admin ~= nil then
+        return false
     end
     if auto_generated then
         local shared = ngx.shared.vn_config
@@ -1579,13 +1628,15 @@ function _M.load_from_file()
                     local re_data = re_f:read("*all")
                     re_f:close()
                     local re_config = decode_json(re_data)
-                    if re_config and re_config.admin then
+                    if type(re_config.admin) == "table" then
                         for _, a in ipairs(re_config.admin) do
+                            if type(a) ~= "table" then goto next_admin end
                             if a.password_hash and a.password_hash ~= "" then
                                 do_write = false
                                 data = re_data
                                 break
                             end
+                            ::next_admin::
                         end
                     end
                 end
@@ -1606,13 +1657,17 @@ function _M.load_from_file()
                 local re_data = re_f:read("*all")
                 re_f:close()
                 local re_config = decode_json(re_data)
-                if re_config and re_config.admin then
+                if type(re_config.admin) == "table" then
                     for _, a in ipairs(re_config.admin) do
+                        if type(a) ~= "table" then goto next_admin end
                         for _, ca in ipairs(config.admin) do
+                            if type(ca) ~= "table" then goto next_ca end
                             if ca.user == a.user and a.password_hash and a.password_hash ~= "" then
                                 ca.password_hash = a.password_hash
                             end
+                            ::next_ca::
                         end
+                        ::next_admin::
                     end
                 end
             end
@@ -1630,7 +1685,11 @@ function _M.load_from_file()
         return false
     end
 
-    local normalized = normalize_defaults(config, _M.schema)
+    local normalized, normalize_errors = normalize_defaults(config, _M.schema)
+    if #normalize_errors > 0 then
+        ngx.log(ngx.ERR, "config normalization failed: ", table.concat(normalize_errors, "; "))
+        return false
+    end
     local compiled = compile_runtime_snapshot(normalized)
     set_config_store(compiled)
     _M.local_hash = ngx.md5(data)
@@ -1647,26 +1706,38 @@ function _M.load_from_file()
     return true
 end
 
+-- Invalid user configuration must not abort init_by_lua. Nothing is published
+-- until the complete normalized snapshot is ready, so a failure retains the
+-- previous last-known-good in-memory configuration.
+function _M.load_from_file()
+    local ok, result = xpcall(load_from_file_unprotected, debug.traceback)
+    if not ok then
+        ngx.log(ngx.ERR, "config loading failed; retaining previous config: ", tostring(result))
+        return false
+    end
+    return result
+end
+
 -- ---------------------------------------------------------------------------
 -- Backup helpers
 -- ---------------------------------------------------------------------------
 local function copy_file(src, dst)
     local f_src, err = io.open(src, "rb")
-    if not f_src then
-        return false, err
-    end
+    if not f_src then return false, err end
     local f_dst, err2 = io.open(dst, "wb")
-    if not f_dst then
-        f_src:close()
-        return false, err2
+    if not f_dst then f_src:close() return false, err2 end
+
+    local buf, read_err = f_src:read("*all")
+    if read_err then
+        f_src:close() f_dst:close()
+        return false, read_err
     end
-    local buf = f_src:read(8192)
-    while buf do
-        f_dst:write(buf)
-        buf = f_src:read(8192)
-    end
-    f_src:close()
-    f_dst:close()
+    local wrote, write_err = f_dst:write(buf or "")
+    local src_closed, src_close_err = f_src:close()
+    local dst_closed, dst_close_err = f_dst:close()
+    if not wrote then return false, write_err or "write failed" end
+    if not src_closed then return false, src_close_err or "source close failed" end
+    if not dst_closed then return false, dst_close_err or "destination close failed" end
     return true
 end
 
@@ -1688,42 +1759,54 @@ if ffi_ok then
 end
 
 local function fsync_dir(dir)
-    if not ffi_ok or not dir or dir == "" then return end
-    -- Use the 3-arg form (mode is ignored unless O_CREAT); the 2-arg open form
-    -- triggers a LuaJIT FFI overload-resolution error ("wrong number of
-    -- arguments for function call") and throws after the rename already
-    -- succeeded — which left config.save() aborting with the lock still held.
-    local fd = ffi.C.open(dir, 0, 0)  -- O_RDONLY
-    if fd and fd >= 0 then
-        ffi.C.fsync(fd)
-        ffi.C.close(fd)
-    end
+    if not ffi_ok or not dir or dir == "" then return true end
+    local ok, result = pcall(function()
+        local fd = ffi.C.open(dir, 0, 0)  -- O_RDONLY
+        if not fd or fd < 0 then return false end
+        local synced = ffi.C.fsync(fd) == 0
+        local closed = ffi.C.close(fd) == 0
+        return synced and closed
+    end)
+    return ok and result == true
 end
 
 atomic_write_json = function(final_path, encoded)
     local tmp_path = final_path .. ".tmp"
     if ffi_ok then
-        -- O_WRONLY(1) | O_CREAT(64) | O_TRUNC(512) = 577 ; mode 0644 = 420
-        local fd = ffi.C.open(tmp_path, 577, 420)
-        if fd and fd >= 0 then
+        local ok, result = pcall(function()
+            -- O_WRONLY(1) | O_CREAT(64) | O_TRUNC(512) = 577 ; mode 0644 = 420
+            local fd = ffi.C.open(tmp_path, 577, 420)
+            if not fd or fd < 0 then return false, "open temporary file failed" end
             local buf = ffi.cast("const char *", encoded)
-            ffi.C.write(fd, buf, #encoded)
-            ffi.C.fsync(fd)
-            ffi.C.close(fd)
-            if os.rename(tmp_path, final_path) then
-                local dir = string.match(final_path, "^(.*)/[^/]*$")
-                fsync_dir(dir)
-                return true
-            end
-            return false
-        end
+            local written = ffi.C.write(fd, buf, #encoded)
+            local synced = ffi.C.fsync(fd) == 0
+            local closed = ffi.C.close(fd) == 0
+            if written ~= #encoded then return false, "short write" end
+            if not synced then return false, "fsync failed" end
+            if not closed then return false, "close failed" end
+            local renamed, rename_err = os.rename(tmp_path, final_path)
+            if not renamed then return false, rename_err or "rename failed" end
+            local dir = string.match(final_path, "^(.*)/[^/]*$")
+            if not fsync_dir(dir) then return false, "directory fsync failed" end
+            return true
+        end)
+        if ok and result == true then return true end
+        os.remove(tmp_path)
+        if ok then return false, result end
+        return false, tostring(result)
     end
-    -- Fallback: buffered IO (no fsync guarantee) when FFI is unavailable.
+    -- Fallback: buffered IO when FFI is unavailable.
     local f = io.open(tmp_path, "w")
     if not f then return false end
-    f:write(encoded)
-    f:close()
-    return os.rename(tmp_path, final_path)
+    local wrote, write_err = f:write(encoded)
+    local closed, close_err = f:close()
+    if not wrote or not closed then
+        os.remove(tmp_path)
+        return false, write_err or close_err or "write/close failed"
+    end
+    local renamed, rename_err = os.rename(tmp_path, final_path)
+    if not renamed then os.remove(tmp_path) return false, rename_err end
+    return true
 end
 
 local function prune_backups(keep_count)
@@ -1753,15 +1836,16 @@ local function prune_backups(keep_count)
 end
 
 local function make_backup(final_path)
-    -- math.floor guards against a fractional ngx.time() leaking a '.' into
-    -- the backup filename (os.time is integral; keep both branches uniform).
     local timestamp = math.floor(ngx and ngx.time() or os.time())
     local backup_dir = home_path() .. "configs/backups/"
     local backup_path = backup_dir .. "config." .. timestamp .. ".json"
-    copy_file(final_path, backup_path)
+    os.execute("mkdir -p " .. string.format("%q", backup_dir))
+    local copied, copy_err = copy_file(final_path, backup_path)
+    if not copied then return nil, copy_err end
     prune_backups(10)
     return backup_path
 end
+
 
 -- ---------------------------------------------------------------------------
 -- Lock helpers (token-based, with refresh)
@@ -1840,15 +1924,18 @@ function _M.save(config, opts)
     -- sentinel "(redacted)" returned by GET /config.  Without this, saving
     -- any config change from the dashboard would overwrite the real hash
     -- and lock out all admins.
-    if config.admin then
+    if type(config.admin) == "table" then
         for _, a in ipairs(config.admin) do
-            if a.password_hash == "(redacted)" and config_data.admin then
+            if type(a) ~= "table" then return false, "admin entries must be tables" end
+            if a.password_hash == "(redacted)" and type(config_data.admin) == "table" then
                 for _, ca in ipairs(config_data.admin) do
+                    if type(ca) ~= "table" then goto next_saved_admin end
                     if ca.user == a.user and ca.password_hash
                             and ca.password_hash ~= "(redacted)" then
                         a.password_hash = ca.password_hash
                         break
                     end
+                    ::next_saved_admin::
                 end
             end
         end
@@ -1884,9 +1971,9 @@ function _M.save(config, opts)
     end
 
     -- Password complexity check before auto-hashing.
-    if config.admin then
+    if type(config.admin) == "table" then
         for _, a in ipairs(config.admin) do
-            if a.password and a.password ~= "" then
+            if type(a.password) == "string" and #a.password > 0 then
                 if #a.password < 8 then
                     release_save_lock(lock_key, lock_token)
                     return false, "admin password must be at least 8 characters"
@@ -1918,16 +2005,19 @@ function _M.save(config, opts)
         if not password_hash_mod or not password_hash_mod.hash then
             return false, "password_hash module unavailable"
         end
-        if config.admin then
+        if type(config.admin) == "table" then
             for i, a in ipairs(config.admin) do
-                if a.password and a.password ~= "" then
-                    local hashed = password_hash_mod.hash(a.password)
+                if type(a) ~= "table" then return false, string.format("admin[%d] must be a table", i) end
+                local plaintext = a.password
+                if type(plaintext) == "string" and #plaintext > 0 then
+                    local hashed = password_hash_mod.hash(plaintext)
                     if not hashed or hashed == "" then
                         return false, string.format("admin[%d]: password hash() returned nil", i)
                     end
                     a.password_hash = hashed
-                    a.password = nil
                 end
+                -- no plaintext admin password is persisted or retained
+                a.password = nil
             end
         end
         return true, nil
@@ -1948,7 +2038,11 @@ function _M.save(config, opts)
         return false, err_or_normalized
     end
 
-    local normalized = normalize_defaults(config, _M.schema)
+    local normalized, normalize_errors = normalize_defaults(config, _M.schema)
+    if #normalize_errors > 0 then
+        release_save_lock(lock_key, lock_token)
+        return false, table.concat(normalize_errors, "; ")
+    end
 
     -- base_uri is not a free-form setting: it is the management path that
     -- THREE layers must agree on — the nginx location block that serves the
@@ -2001,7 +2095,11 @@ function _M.save(config, opts)
 
     -- prepare file paths
     local final_path = config_json_path()
-    make_backup(final_path)
+    local backed_up, backup_err = make_backup(final_path)
+    if not backed_up then
+        release_save_lock(lock_key, lock_token)
+        return false, "backup failed: " .. tostring(backup_err)
+    end
     refresh_save_lock(lock_key, lock_token, lock_ttl)
 
     -- Durable atomic write: tmp + fsync + rename + dir fsync. Without the
@@ -2124,7 +2222,27 @@ end
 -- ---------------------------------------------------------------------------
 function _M.report()
     mark_dict_sections(config_data)
-    return json.encode(config_data)
+    local safe = deep_copy(config_data)
+    if type(safe.admin) == "table" then
+        for _, a in ipairs(safe.admin) do
+            if type(a) == "table" then
+                a.password = nil
+                a.password_hash = "(redacted)"
+            end
+        end
+    end
+    if type(safe.security) == "table" and safe.security.session_secret ~= nil
+            and safe.security.session_secret ~= "" then
+        safe.security.session_secret = "(redacted)"
+    end
+    if type(safe.geoip) == "table" then
+        for _, k in ipairs({ "license_key", "abuseipdb_key", "ipinfo_token" }) do
+            if safe.geoip[k] ~= nil and safe.geoip[k] ~= "" then safe.geoip[k] = "(redacted)" end
+        end
+    end
+    local ok, encoded = pcall(json.encode, safe)
+    if not ok then return nil, tostring(encoded) end
+    return encoded
 end
 
 -- Hash of the config currently in force.
@@ -2154,9 +2272,16 @@ function _M.current_hash()
     return v or _M.local_hash or ""
 end
 
--- Exposed for testing (not part of public API)
+-- Exposed for testing (not part of public API). Structural errors are a
+-- validation result, never a Lua exception for callers on a request path.
 function _M.validate_config(config)
-    return validate_config(config)
+    local ok, result, err = xpcall(function()
+        return validate_config(config)
+    end, debug.traceback)
+    if not ok then
+        return false, tostring(result)
+    end
+    return result, err
 end
 
 -- Exposed for testing: the matcherJson alias expansion that runs ahead of

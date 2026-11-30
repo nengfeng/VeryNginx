@@ -235,6 +235,18 @@ def test_upgrade_backfill_logic():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_upgrade_secret_is_applied_after_restore():
+    """Step 5 must not restore an older config over the backfilled secret."""
+    with open(os.path.join(ROOT, "tools", "upgrade.sh"), "r") as f:
+        script = f.read()
+    restore = script.index('cp -r -f "${BACKUP_DIR}/configs/." "${VN_DIR}/configs/"')
+    backfill = script.index('info "=== Step 5a: 补齐 session_secret ==="')
+    if restore < backfill:
+        ok("session_secret backfill runs after config restoration")
+    else:
+        ko("Step 5 restores configs over the session_secret backfill")
+
+
 def main():
     print("== install path: security.session_secret ==")
     installer = load_installer()
@@ -246,6 +258,7 @@ def main():
     test_missing_config_file(installer)
     test_upgrade_script_backfills_the_secret()
     test_upgrade_backfill_logic()
+    test_upgrade_secret_is_applied_after_restore()
 
     print("")
     print("Install path tests: %d passed, %d failed" % (PASS, FAIL))

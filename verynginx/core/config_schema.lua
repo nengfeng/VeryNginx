@@ -86,7 +86,12 @@ function _M.normalize_node(schema_node, raw_value, opts)
                         val = deep_copy(default)
                     end
                 end
-                if schema_node.min_len and #val < schema_node.min_len then
+                -- The declared default (notably session_secret="") is valid
+                -- by definition; only explicit non-default values are checked.
+                local is_default = schema_node.default ~= nil
+                    and type(schema_node.default) == "string"
+                    and val == schema_node.default
+                if schema_node.min_len and not is_default and #val < schema_node.min_len then
                     add_err("string too short (min_len=" .. schema_node.min_len .. ")")
                     val = deep_copy(default)
                 end
@@ -104,9 +109,6 @@ function _M.normalize_node(schema_node, raw_value, opts)
                 --
                 -- This skips only an exact match against the default; a value the
                 -- operator set to something else is still checked.
-                local is_default = schema_node.default ~= nil
-                    and type(schema_node.default) == "string"
-                    and val == schema_node.default
                 if schema_node.pattern and not is_default
                     and not val:match(schema_node.pattern) then
                     add_err("string does not match pattern '" .. schema_node.pattern .. "'")

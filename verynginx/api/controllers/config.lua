@@ -147,8 +147,11 @@ local function handle_get_config()
     end
     local ok, decoded = pcall(json.decode, raw)
     if ok and decoded then
-        for _, a in ipairs(decoded.admin or {}) do
-            a.password_hash = "(redacted)"
+        for _, a in ipairs(type(decoded.admin) == "table" and decoded.admin or {}) do
+            if type(a) == "table" then
+                a.password = nil
+                a.password_hash = "(redacted)"
+            end
         end
         -- Only emit the sentinel for a field that is actually set: a
         -- round-tripped GET must be byte-stable, so an unset
@@ -167,7 +170,7 @@ local function handle_get_config()
         -- body no longer shuffles with each save's table parse layout.
         return config_mod.canonical_json(decoded)
     end
-    return raw
+    return json.encode({ ret = "failed", message = "config unavailable" })
 end
 
 --- GET /config/export - download config.json (sanitized: no password hashes, no session secret)
@@ -182,8 +185,11 @@ local function handle_export_config()
     f:close()
     local ok, decoded = pcall(json.decode, content)
     if ok and decoded then
-        for _, a in ipairs(decoded.admin or {}) do
-            a.password_hash = "(redacted)"
+        for _, a in ipairs(type(decoded.admin) == "table" and decoded.admin or {}) do
+            if type(a) == "table" then
+                a.password = nil
+                a.password_hash = "(redacted)"
+            end
         end
         -- Only emit the sentinel for a field that is actually set: a
         -- round-tripped GET must be byte-stable, so an unset
@@ -199,6 +205,9 @@ local function handle_export_config()
     end
     if ok then
         content = require("core.config").canonical_json(decoded)
+    else
+        ngx.status = 500
+        content = json.encode({ ret = "failed", message = "invalid config JSON; nothing exported" })
     end
     ngx.header["content-type"] = "application/json; charset=utf-8"
     ngx.header["content-disposition"] = 'attachment; filename="config.json"'
