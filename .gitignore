@@ -18,3 +18,7 @@ verynginx/configs/waf-rules-backup-*.json
 !verynginx/configs/waf-rules.default.json
 node_modules/
 verynginx/configs/backups/*.json
+
+# Local audit reports are working notes, never versioned
+AUDIT_REPORT.md
+audit-report*.md
