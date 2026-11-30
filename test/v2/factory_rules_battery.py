@@ -831,6 +831,48 @@ def main():
         ("https://oauth.example.com/callback", False),
     ], "vn_ssrf_0021")
 
+    # ---- 8b. vn_scanner_0014 scanner-UA pins (audit P2-29) ---------------
+    # The busted rig's ngx.re stub is Lua-patterns-only (no (?i), no \b),
+    # so this pattern's behaviour pins live here. Every vector was dual-run
+    # against real PCRE (grep -P, same family nginx compiles ≈ with) before
+    # landing: 31/31 agreed. The grep on this host links the same
+    # libpcre2-8.so.0 nginx does, and the vectors are ASCII-only, so no
+    # byte/CJK boundary divergence class (see header) applies and all
+    # vectors pin here directly.
+    sc = by["vn_scanner_0014"]
+    check(sc["action"] == "block" and sc["enable"] is True
+          and sc["category"] == "scanner" and sc["priority"] == 30,
+          "vn_scanner_0014 block/enabled/scanner/@30")
+    suap = re.compile(regex_values(sc["matcher"])[0], re.I)
+    scanner_hits = [
+        "ffuf/2.1.0", "FFuF/1.0.2",                     # tool UA + stylized case
+        "fuzz faster u fool/3.0", "Fuzz Faster U Fool/4.0.0-beta",
+        "myffuf",  # accepted: ffuf\b carries no LEFT boundary
+        "Nikto/2.1.6", "Nmap Scripting Engine", "sqlmap/1.8.6",
+        "WPScan v3.8.9", "wpscan-cli/1.0", "gobuster/3.8",
+        "feroxbuster/1.3.0", "Nuclei - The Nuclei Project",
+        "burpsuite-pro/1.0", "THC-Hydra 8.2", "Acunetix 19.2",
+        "nessus-plugin-tester", "Mozilla/5.0 (compatible; OpenVAS)",
+    ]
+    for s in scanner_hits:
+        check(suap.search(s), f"scanner hit: {s!r}")
+    scanner_clears = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        "Googlebot/2.1 (+http://www.google.com/bot.html)",
+        "curl/8.5.0",  # curl/wget/requests are intentionally not in the list
+        "wget/1.21.4", "python-requests/2.32.3", "Go-http-client/1.1",
+        "jobuster/2.0",  # near-miss: gobuster\b never sits inside "jobuster"
+        "Burp Scanner v1.7.36",  # documented gap: the branch is "burpsuite"
+        # (no space), so spaced spellings of the tool walk past it
+        "app-scan v1",  # hyphenated is not "appscan"
+        "scanning the network for fun",
+        "Mozilla/5.0 (compatible; Baiduspider)",
+        "MyZapApp",  # zap\b: p->A is not a word boundary
+    ]
+    for s in scanner_clears:
+        check(not suap.search(s), f"scanner clear: {s!r}")
+
     # ---- 7. other invariants (v14 sections retained) --------------------
     print("== v14 invariants retained ==")
     ex_vals = []
