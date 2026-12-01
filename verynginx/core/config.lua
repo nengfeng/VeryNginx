@@ -2128,6 +2128,15 @@ local function make_backup(final_path)
     local backup_dir = home_path() .. "configs/backups/"
     local backup_path = backup_dir .. "config." .. timestamp .. ".json"
     os.execute("mkdir -p " .. string.format("%q", backup_dir))
+    -- A missing current config is NOT a backup failure: there is simply
+    -- nothing to back up yet (first save on a fresh install, or a clean
+    -- CI checkout). Only a real copy error blocks the publish.
+    local probe = io.open(final_path, "rb")
+    if probe then
+        probe:close()
+    else
+        return true, "no existing config to back up"
+    end
     local copied, copy_err = copy_file(final_path, backup_path)
     if not copied then return nil, copy_err end
     prune_backups(10)
