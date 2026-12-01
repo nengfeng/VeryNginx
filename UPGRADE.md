@@ -1,21 +1,16 @@
 # VeryNginx v2 升级指南
 
-## 2026-11-30 V2.3.3
+## 2026-12-01 V2.3.2
 
-热修复：V2.3.2 的 `kernel_ip_blocking` 严格校验导致线上 500。**替换代码、reload 即生效，无需改配置、无需迁移。**
+本版本是 P0/P1 安全加固批次 + `kernel_ip_blocking` 严格校验热修复 + P2 收尾（测试覆盖 / 行为 pin / 仓库卫生）的**最终合并发布**：**替换代码、重启即生效，无配置迁移**。
 
-### 修复内容（P0 回归）
+### 严格校验回归修复
+
+`kernel_ip_blocking` 严格校验曾导致线上 500。替换代码、reload 即生效，无需改配置、无需迁移。
 
 - **数值字符串容错**：schema walker 对 `integer`/`number` 叶子字段与 `integer` 数组元素，把格式干净的数字字符串（如 `protected_ports: ["80"]`）强制转换为数值，不再让单个坏类型硬失败整个配置加载；非法值（`"abc"`、`"80.5"`）仍拒绝。旧版本 dashboard 写出的字符串端口配置现在可正常加载。
 - **dashboard 写整型**：kernel IP-blocking 表单保存 `protected_ports` 时写整型而非字符串，新保存的配置类型干净。
 - **首启 fallback**：首次加载（无 last-known-good）时校验/归一化失败，改为**仅内存**使用随发布模板（`config.default.json`，缺失时用纯 schema 默认值）启动，operator 文件保留在盘上待修——与损坏文件启动同策。后续 reload 失败仍保留 last-known-good。空配置存储导致的 `nil` 索引崩溃（全站点 500）不再发生。
-- **升级 pin 前进到 V2.3.3**：`upgrade.sh` 的 `VN_PINNED_COMMIT` 更新；不回退到不含本修复的 V2.3.2 代码。
-
----
-
-## 2026-11-30 V2.3.2
-
-本版本是 P0/P1 安全加固批次，**替换代码、重启即生效，无配置迁移**。
 
 ### 配置健壮性（P0）
 
@@ -45,10 +40,25 @@
 - `install.py`：不再用 `cp -r -f` 覆盖 `configs/config.json` 等 runtime 文件；`session_secret` 写入改为原子（temp + `fsync` + `rename`）。
 - `install-lnmp.sh`：`session_secret` backfill 独立为 `ensure_session_secret`，不再与 admin early-return 耦合；已有密码 hash 也能补 secret。
 
+### P2 收尾（测试覆盖 / 行为 pin）
+
+- **测试覆盖（P2-28）**：新增 8 个 spec（cidr / hmac / password_hash / csrf / action / proxy_pass / api_controllers / matcher_method_referer）；顺手修 4 个潜伏缺陷：
+  - `core.cidr`：`parse_ipv4` 补八位组 ≤255 校验（"1.2.3.999" 数值别名可绕过白名单的洞）；`cidr_mask` 补前缀 0..32 守卫（/33 不再因 `bit.band` 收到小数而违反 never-error 契约）。
+  - `core.password_hash`：`constant_time_compare` 不再依赖 LuaJIT-only 的裸 `bit.bor` 全局（标准 Lua 下 verify 会全炸），改纯 Lua 非零标志累加。
+  - `plugin/proxy_pass/balancer`：熔断 `incr` 初值 1→0（原来 2 次失败即开，与 3 次契约 off-by-one）。
+  - `core.bit_compat`：加完整性门（候选后端须含 band/bor/bxor），旧 spec 泄漏的 band-only 假 `bit` 桩自动失效。
+- **行为 pin（P2-29）**：`vn_scanner_0014` 扫描器 UA 规则 31 向量进 factory battery（18 正例含 ffuf/FFuF/"fuzz faster u fool" 三态与 myffuf；13 负例含 jobuster、`Burp Scanner` no-space 缺口、MyZapApp、app-scan）；真机 PCRE 双跑（与 nginx 同 libpcre2-8 库）31/31 一致。
+
 ### CI 门禁
 
-- 新增：`install_helper_contract_test`、`install_vhost_patch_test`、`factory_rules_battery` 进 CI。
-- `go vet` 加入 helper-tests job；`go test` 改为 `-count=1`。
+- `install_helper_contract_test`、`install_vhost_patch_test`、`factory_rules_battery` 进 CI；`go vet` 加入 helper-tests job；`go test` 改为 `-count=1`。
+- 新增门：gofmt 干净、`go mod tidy` no-op、ja4/ja4h 金向量（LuaJIT FFI）、visual matcher builder、helper E2E（Docker privileged nftables）。
+- `git check-ignore` 门（P2-30）：覆盖 11 条 runtime/审计路径，`.gitignore` 漏掉的 5 个 runtime 文件（waf-rule-stats / waf-recent-hits / kernel-blocking-state / ip-reputation-flagged / 写探针）已补齐；任何忽略规则被删都会让构建失败。
+
+### 发布元数据
+
+- `upgrade.sh` 的 `VN_PINNED_COMMIT` 固定为不可变 tag `V2.3.2`。
+- dashboard `?v=` base 改为 `2.3.2-*`（VERSION 2.3.2），升级时强制缓存失效。
 
 ---
 
