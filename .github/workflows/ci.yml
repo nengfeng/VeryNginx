@@ -36,6 +36,32 @@ jobs:
       - name: Check dashboard cache tags track VERSION
         run: |
           node test/v2/check_cache_tags.js
+      - name: Check runtime files are git-ignored
+        # Regression gate for .gitignore drift: every runtime-generated path
+        # must stay ignored. If any pattern is ever deleted from .gitignore
+        # (or verynginx/configs/.gitignore), this fails.
+        run: |
+          fail=0
+          for f in \
+            verynginx/configs/config.json \
+            verynginx/configs/statistics.json \
+            verynginx/configs/waf-rules.json \
+            verynginx/configs/waf-rules-history.json \
+            verynginx/configs/waf-rules-backup-x.json \
+            verynginx/configs/waf-rule-stats.json \
+            verynginx/configs/waf-recent-hits.json \
+            verynginx/configs/kernel-blocking-state.json \
+            verynginx/configs/ip-reputation-flagged.json \
+            verynginx/configs/.waf_write_test \
+            AUDIT_REPORT.md; do
+            if git check-ignore -q "$f"; then
+              echo "  ignored: $f"
+            else
+              echo "FAIL: not git-ignored: $f"
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ]
 
   unit-tests:
     runs-on: ubuntu-latest
