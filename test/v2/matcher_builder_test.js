@@ -139,6 +139,52 @@ function main() {
     if (mb.mode === 'json') ok('invalid JSON opens in JSON mode');
     else ko('invalid JSON mode: ' + mb.mode);
 
+    // 7) Regression: switching to visual must NOT force visual mode / render
+    //    stale rows when the JSON is unparseable.
+    const cleanMatcher = JSON.stringify({ Composite: { operator: 'OR', conditions: [
+        { URI: { operator: '=', value: '/favicon.ico' } },
+        { URI: { operator: '≈', value: '/wp-content/uploads/' } },
+    ] } });
+    // seed a previous visualization so stale rows exist
+    mb.mode = 'json'; mb.json = cleanMatcher; mb.error = '';
+    e.mbRawToRows();
+    const staleSnapshot = JSON.stringify(mb.rows);
+    // paste the COMPILED runtime matcher (3-key top-level + 3-key inner
+    // conditions) which the visual builder cannot parse
+    const compiledMatcher = JSON.stringify({
+        Composite: { operator: 'OR', conditions: [
+            { _matcher_crc: 1, _sorted_conditions: [], URI: { operator: '=', value: '/favicon.ico' } },
+            { _matcher_crc: 2, _sorted_conditions: [], URI: { operator: '≈', value: '/wp-content/uploads/' } },
+        ] },
+        _sorted_conditions: [], _matcher_crc: 3,
+    });
+
+    // (a) direct button mbRawToRows: returns false, error shown, stale rows not adopted, JSON untouched
+    mb.mode = 'json'; mb.json = compiledMatcher; mb.error = '';
+    const rawRet = e.mbRawToRows();
+    if (rawRet === false && mb.error && JSON.stringify(mb.rows) === staleSnapshot && mb.json === compiledMatcher)
+        ok('unparseable JSON: mbRawToRows returns false, error shown, stale rows not adopted, JSON untouched');
+    else ko('unparseable mbRawToRows: ret=' + rawRet + ' error=' + mb.error + ' rows=' + JSON.stringify(mb.rows));
+
+    // (b) mode toggle mbMode('visual'): does NOT force visual; stays JSON with error
+    mb.mode = 'json'; mb.json = compiledMatcher; mb.error = '';
+    e.mbMode('visual');
+    if (mb.mode === 'json' && mb.error && JSON.stringify(mb.rows) === staleSnapshot)
+        ok("mbMode('visual') with unparseable JSON stays in JSON mode, no stale-visual");
+    else ko("mbMode('visual') forced stale visual: mode=" + mb.mode + ' error=' + mb.error);
+
+    // (c) control: mode toggle with valid clean JSON DOES switch to visual + reparse rows
+    mb.mode = 'json'; mb.json = cleanMatcher; mb.error = '';
+    e.mbMode('visual');
+    if (mb.mode === 'visual' && !mb.error && mb.rows.length === 2 && mb.rows[1].value === '/wp-content/uploads/')
+        ok("mbMode('visual') with valid JSON switches to visual and reparses rows");
+    else ko("mbMode('visual') valid: mode=" + mb.mode + ' rows=' + JSON.stringify(mb.rows));
+
+    // (d) standalone button returns true on success
+    mb.mode = 'json'; mb.json = cleanMatcher; mb.error = '';
+    if (e.mbRawToRows() === true && mb.mode === 'visual') ok('mbRawToRows returns true on success');
+    else ko('mbRawToRows success return value');
+
     finish();
 }
 

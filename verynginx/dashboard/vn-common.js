@@ -1341,13 +1341,19 @@
         const parsed = mbParse(JSON.parse(mb.json));
         mb.logic = parsed.logic; mb.rows = parsed.rows.length ? parsed.rows : [mbNewRow()];
         mb.mode = 'visual'; mb.error = '';
-      } catch (e) { mb.error = e.message; }
+        return true;
+      } catch (e) { mb.error = e.message; return false; }
     }
     function mbMode(m) {
       if (m === mb.mode) return;
-      if (m === 'visual') { mbRawToRows(); }
-      else { mb.error = ''; }
-      mb.mode = m;
+      if (m === 'visual') {
+        // Only switch to visual when the JSON parses cleanly; on failure stay
+        // in JSON mode with the error shown instead of rendering stale rows
+        // from a previous visualization.
+        mbRawToRows();
+        return;
+      }
+      mb.error = ''; mb.mode = m;
     }
     function mbApply() {
       const t = mbTargets[mb.target];
