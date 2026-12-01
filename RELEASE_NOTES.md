@@ -4,7 +4,7 @@
 
 - **升级方式：替换代码、重启 nginx 即生效，无配置迁移。**
 - 逐项升级/修复说明见 `UPGRADE.md → "## 2026-12-01 V2.3.2"`。
-- 发布 commit `3991e51`，tag `V2.3.2`（不可变 release tag；`tools/upgrade.sh` 的信任锚本版起固定为该 tag）。
+- 发布 commit `bf55e0b`，tag `V2.3.2`（不可变 release tag；`tools/upgrade.sh` 的信任锚本版起固定为该 tag）。
 
 ## 本版包含（相对 V2.3.1）
 
@@ -56,6 +56,7 @@
 - **dashboard**：overview 崩溃、WAF undo、KB 清除、KB token 卡；表单 label 全部关联控件、对话框标 `role=dialog`（可访问性）。
 - **安装 / helper**：`.sock` 节点改用 `SocketGroup=`（去掉 root chgrp oneshot）；全新安装不再出现 `helper_unavailable`。
 - **内核封禁**：bounded dispatch flush 替代 depth=0 桩；helper 空闲关闭/重启后的自愈。
+- **配置保存**：首次保存（尚不存在 `config.json`，如全新安装/干净环境）备份步骤不再误报"备份失败"而拒绝发布；源文件缺失 = 无可备份，真实拷贝失败仍按 P0 契约阻断。
 
 ### 质量收尾（P2）
 
@@ -79,5 +80,5 @@
 
 ## 质量门
 
-- 本机全绿：busted spec 562 / phase0 659、luacheck 与基线一致、JS 三检查 + matcher builder、install 契约 18+14+9、factory battery 514 PASS、ja4 金向量 6 checks、Go vet/test/gofmt/tidy。
+- 本机全绿：busted spec 562 / phase0 662（含 first-save 路径 3 断言）、luacheck 与基线一致、JS 三检查 + matcher builder、install 契约 18+14+9、factory battery 514 PASS、ja4 金向量 6 checks、Go vet/test/gofmt/tidy。
 - Docker integration 与 Go `E2E=1`（CAP_NET_ADMIN nftables）由 CI 特权 job 覆盖。
