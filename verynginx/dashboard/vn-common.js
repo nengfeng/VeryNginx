@@ -1255,7 +1255,37 @@
     // Parse a matcher definition object into rows + logic. Supports the
     // single-condition shape {Field:{...}} and Composite (one level; nested
     // composites are left as raw JSON rather than silently mangled).
+    // Normalize a matcher to the clean authoring form mbParse accepts, so a
+    // matcher in its COMPILED RUNTIME form visualizes too. The matcher engine
+    // itself ignores '_'-prefixed keys and prefers _sorted_conditions
+    // (matcher/init.lua precompute + compile_runtime_snapshot add _matcher_crc
+    // / _sorted_conditions and inner duplicate copies); the builder did not.
+    function mbNormalizeMatcher(obj) {
+      if (Array.isArray(obj)) return obj.map(mbNormalizeMatcher);
+      if (!obj || typeof obj !== 'object') return obj;
+      const out = {};
+      for (const k of Object.keys(obj)) {
+        if (k.charAt(0) === '_') continue;   // drop compile-time metadata
+        out[k] = mbNormalizeMatcher(obj[k]);
+      }
+      // If nothing authored remains, unpack the compiled mirror list
+      // _sorted_conditions ([{type, cond, order}]) back into a matcher.
+      if (Object.keys(out).length === 0
+          && Array.isArray(obj._sorted_conditions) && obj._sorted_conditions.length) {
+        return mbRebuildSorted(obj._sorted_conditions);
+      }
+      return out;
+    }
+    function mbRebuildSorted(sorted) {
+      const items = (sorted || []).filter(s => s && typeof s.type === 'string' && s.cond);
+      const conds = items.map(s => ({ [s.type]: mbNormalizeMatcher(s.cond) }));
+      if (conds.length === 0) return {};
+      if (conds.length === 1) return conds[0];
+      return { Composite: { operator: 'AND', conditions: conds } };
+    }
     function mbParse(obj) {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('匹配器必须是 JSON 对象');
+      obj = mbNormalizeMatcher(obj);
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('匹配器必须是 JSON 对象');
       const keys = Object.keys(obj);
       if (keys.length === 1 && keys[0] === 'Composite') {

@@ -149,25 +149,18 @@ function main() {
     mb.mode = 'json'; mb.json = cleanMatcher; mb.error = '';
     e.mbRawToRows();
     const staleSnapshot = JSON.stringify(mb.rows);
-    // paste the COMPILED runtime matcher (3-key top-level + 3-key inner
-    // conditions) which the visual builder cannot parse
-    const compiledMatcher = JSON.stringify({
-        Composite: { operator: 'OR', conditions: [
-            { _matcher_crc: 1, _sorted_conditions: [], URI: { operator: '=', value: '/favicon.ico' } },
-            { _matcher_crc: 2, _sorted_conditions: [], URI: { operator: '≈', value: '/wp-content/uploads/' } },
-        ] },
-        _sorted_conditions: [], _matcher_crc: 3,
-    });
+    // truly unparseable input (not JSON / not a matcher) for the stale-visual regression
+    const junkJson = '{ broken json ,,,';
 
     // (a) direct button mbRawToRows: returns false, error shown, stale rows not adopted, JSON untouched
-    mb.mode = 'json'; mb.json = compiledMatcher; mb.error = '';
+    mb.mode = 'json'; mb.json = junkJson; mb.error = '';
     const rawRet = e.mbRawToRows();
-    if (rawRet === false && mb.error && JSON.stringify(mb.rows) === staleSnapshot && mb.json === compiledMatcher)
+    if (rawRet === false && mb.error && JSON.stringify(mb.rows) === staleSnapshot && mb.json === junkJson)
         ok('unparseable JSON: mbRawToRows returns false, error shown, stale rows not adopted, JSON untouched');
     else ko('unparseable mbRawToRows: ret=' + rawRet + ' error=' + mb.error + ' rows=' + JSON.stringify(mb.rows));
 
     // (b) mode toggle mbMode('visual'): does NOT force visual; stays JSON with error
-    mb.mode = 'json'; mb.json = compiledMatcher; mb.error = '';
+    mb.mode = 'json'; mb.json = junkJson; mb.error = '';
     e.mbMode('visual');
     if (mb.mode === 'json' && mb.error && JSON.stringify(mb.rows) === staleSnapshot)
         ok("mbMode('visual') with unparseable JSON stays in JSON mode, no stale-visual");
@@ -184,6 +177,57 @@ function main() {
     mb.mode = 'json'; mb.json = cleanMatcher; mb.error = '';
     if (e.mbRawToRows() === true && mb.mode === 'visual') ok('mbRawToRows returns true on success');
     else ko('mbRawToRows success return value');
+
+    // 8) Auto-normalize: a COMPILED runtime matcher (_matcher_crc /
+    //    _sorted_conditions / inner duplicate copies, matcher.precompute +
+    //    compile_runtime_snapshot output) is stripped + unpacked, then parsed.
+    const compiledMatcher = JSON.stringify({
+        Composite: { operator: 'OR', conditions: [
+            { _matcher_crc: 1, _sorted_conditions: [{ type: 'URI', cond: { operator: '=', value: '/favicon.ico' }, order: 2 }], URI: { operator: '=', value: '/favicon.ico' } },
+            { _matcher_crc: 2, _sorted_conditions: [{ type: 'URI', cond: { operator: '≈', value: '/wp-content/uploads/' }, order: 2 }], URI: { operator: '≈', value: '/wp-content/uploads/' } },
+        ] },
+        _sorted_conditions: [{ type: 'Composite', cond: { operator: 'OR', conditions: [] }, order: 10 }],
+        _matcher_crc: 3,
+        _matcher_def: { anything: true },
+    });
+
+    // (a) compiled form now re-parses into visual
+    mb.mode = 'json'; mb.json = compiledMatcher; mb.error = '';
+    const compRet = e.mbRawToRows();
+    if (compRet === true && mb.mode === 'visual' && !mb.error
+        && mb.rows.length === 2 && mb.rows[0].op === '=' && mb.rows[0].value === '/favicon.ico'
+        && mb.rows[1].op === '≈' && mb.rows[1].value === '/wp-content/uploads/' && mb.logic === 'OR')
+        ok('compiled runtime matcher auto-normalized (strip _ keys + unpack mirror) and visualized');
+    else ko('compiled matcher normalize: ret=' + compRet + ' mode=' + mb.mode + ' logic=' + mb.logic + ' rows=' + JSON.stringify(mb.rows) + ' err=' + mb.error);
+
+    // (b) emitted JSON is CLEAN: no '_'-prefixed metadata anywhere, correct shape
+    let outTarget = compiledMatcher;
+    e.mbBindTarget('clean-emit', () => compiledMatcher, (v) => { outTarget = v; });
+    mb.target = 'clean-emit'; mb.mode = 'visual';
+    e.mbApply();
+    let emitted = JSON.parse(outTarget);
+    const hasUnderscoreKey = (o) => o && typeof o === 'object' && (Array.isArray(o) ? o.some(hasUnderscoreKey)
+        : Object.keys(o).some(k => k.charAt(0) === '_' || hasUnderscoreKey(o[k])));
+    if (!hasUnderscoreKey(emitted) && emitted.Composite && emitted.Composite.conditions.length === 2
+        && emitted.Composite.conditions.every(c => Object.keys(c).length === 1))
+        ok('mbApply emits clean authoring JSON (no _ keys, 1-key conditions)');
+    else ko('clean emit: ' + outTarget);
+
+    // (c) inert / metadata-only matcher still NOT visualizable (and not savable): {} and _-keys-only
+    mb.mode = 'json'; mb.error = '';
+    mb.json = '{}'; const rEmpty = e.mbRawToRows();
+    const emptyOk = (rEmpty === false && mb.mode === 'json');
+    mb.json = '{"_matcher_crc":123,"_sorted_conditions":[]}'; const rMeta = e.mbRawToRows();
+    const metaOk = (rMeta === false && mb.mode === 'json');
+    if (emptyOk && metaOk) ok('empty {} and metadata-only matcher still rejected (P1 no empty matcher)');
+    else ko('inert matcher handling: empty ret=' + rEmpty + ' meta ret=' + rMeta + ' mode=' + mb.mode);
+
+    // (d) inner _ keys stripped inside Composite conditions
+    mb.mode = 'json'; mb.error = '';
+    mb.json = JSON.stringify({ Composite: { operator: 'AND', conditions: [ { _matcher_crc: 9, URI: { operator: '=', value: '/a' } } ] } });
+    const rInner = e.mbRawToRows();
+    if (rInner === true && mb.rows.length === 1 && mb.rows[0].value === '/a') ok('inner _ keys stripped inside Composite conditions');
+    else ko('inner _ strip in Composite: ' + JSON.stringify(mb.rows) + ' err=' + mb.error);
 
     finish();
 }
