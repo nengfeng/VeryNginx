@@ -826,6 +826,10 @@ patch_nginx_conf() {
   # a stale prefix (marker alone proves nothing about WHERE they point).
   replace_server_block
 
+  # 5) expose PHP-FPM status for the panel's 后端与容量 "FPM 活跃/上限"
+  #    card: check whether /php-fpm_status forwarding exists; add if not.
+  ensure_php_fpm_status
+
 
 }
 
@@ -1033,6 +1037,210 @@ PYEOF
       die "Server block patch failed: $out"
       ;;
   esac
+}
+
+# ----- PHP-FPM status exposure (panel: 后端与容量 / FPM 活跃/上限) ----------
+# VeryNginx's live controller scrapes http://127.0.0.1/php-fpm_status to fill
+# live.backend.fpm; without PHP-FPM `pm.status_path = /php-fpm_status` AND an
+# nginx `location = /php-fpm_status` forwarding to FastCGI, the panel renders
+# "— / —". VeryNginx historically did NOT add the nginx forwarding. This step
+# checks for it and, if missing, injects a loopback-only location that reuses
+# each PHP server's own `fastcgi_pass` target. It does NOT auto-edit PHP-FPM
+# pools (distro-specific, needs an FPM restart); it only checks `pm.status_path`
+# and tells the operator what to add.
+ensure_php_fpm_status() {
+  local py_script out token
+  py_script=$(mktemp /tmp/vn_fpm_status.XXXXXX.py)
+  cat > "$py_script" << 'PYEOF'
+import re, os, glob, shutil, datetime, sys
+
+nginx_conf = sys.argv[1]
+FPM_MARK = '# VeryNginx: expose PHP-FPM status to the panel (loopback only)'
+LOC_PAT = re.compile(r'\blocation\s+(?:=\s+|~\*?\s+|\^~\s+)?/php-fpm_status\b')
+FPM_PASS = re.compile(r'\bfastcgi_pass\s+([^;]+);')
+OUR_BLOCK = re.compile(re.escape(FPM_MARK) + r'\s*\n[ \t]*location\s+=\s+/php-fpm_status\s*\{(?:[^{}]|\{[^{}]*\})*\}', re.S)
+
+def mask_comments_strings(t):
+    out=[]; i=0; n=len(t); q=None; h=False
+    while i < n:
+        c = t[i]
+        if h:
+            out.append('\n' if c=='\n' else ' ')
+            if c=='\n': h=False
+            i += 1; continue
+        if q:
+            if c == '\\': out.append('  '); i += 2; continue
+            out.append(' ')
+            if c == q: q = None
+            i += 1; continue
+        if c == '#': h=True; out.append(' '); i += 1; continue
+        if c in ('"', "'"): q=c; out.append(' '); i += 1; continue
+        out.append(c); i += 1
+    return ''.join(out)
+
+def match_brace(t, open_idx):
+    depth = 0
+    for j in range(open_idx, len(t)):
+        if t[j] == '{': depth += 1
+        elif t[j] == '}':
+            depth -= 1
+            if depth == 0: return j
+    return -1
+
+def find_named_blocks(t, name):
+    res = []
+    for m in re.finditer(r'\b' + name + r'\b[ \t]*\{', t):
+        ob = m.end() - 1
+        cb = match_brace(t, ob)
+        if cb != -1: res.append((m.start(), ob, cb))
+    return res
+
+def strip_our_fpm(t):
+    return OUR_BLOCK.sub('', t)
+
+def collect_files():
+    files = [nginx_conf]
+    seen = {os.path.realpath(nginx_conf)}
+    try:
+        with open(nginx_conf) as f: main = f.read()
+    except OSError:
+        return files
+    masked = mask_comments_strings(main)
+    base = os.path.dirname(nginx_conf) or '.'
+    for m in re.finditer(r'^[ \t]*include[ \t]+([^;]+);', masked, re.M):
+        inc = m.group(1).strip()
+        if not inc: continue
+        if not os.path.isabs(inc): inc = os.path.join(base, inc)
+        for exp in glob.glob(inc):
+            if os.path.isfile(exp) and os.path.realpath(exp) not in seen:
+                seen.add(os.path.realpath(exp)); files.append(exp)
+    return files
+
+def backup(path):
+    ts = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    try: shutil.copy2(path, path + '.bak.' + ts)
+    except OSError: pass
+
+def our_fpm_block(indent, target):
+    return ('\n' + indent + FPM_MARK + '\n'
+        + indent + 'location = /php-fpm_status {\n'
+        + indent + '    access_log off;\n'
+        + indent + '    allow 127.0.0.1;\n'
+        + indent + '    deny all;\n'
+        + indent + '    fastcgi_pass ' + target + ';\n'
+        + indent + '    fastcgi_param SCRIPT_FILENAME /php-fpm_status;\n'
+        + indent + '    fastcgi_param SCRIPT_NAME /php-fpm_status;\n'
+        + indent + '    fastcgi_param QUERY_STRING "";\n'
+        + indent + '    fastcgi_param REQUEST_METHOD GET;\n'
+        + indent + '    fastcgi_param CONTENT_TYPE "";\n'
+        + indent + '    fastcgi_param CONTENT_LENGTH 0;\n'
+        + indent + '}\n')
+
+files = collect_files()
+orig = {}
+for p in files:
+    try:
+        with open(p) as f: orig[p] = f.read()
+    except OSError:
+        orig[p] = ''
+
+# Already present ANYWHERE (incl. http-level / includes), excluding our own
+# previously injected blocks? our marker blocks are removed first.
+already = any(LOC_PAT.search(mask_comments_strings(t)) for t in orig.values())
+if already:
+    print("ALREADY_PRESENT"); sys.exit(0)
+
+any_php = any(FPM_PASS.search(mask_comments_strings(t)) for t in orig.values())
+if not any_php:
+    print("NO_PHP"); sys.exit(0)
+
+changed = 0; total = 0; injected = 0
+for path in files:
+    text = orig[path]
+    masked = mask_comments_strings(text)
+    http_spans = find_named_blocks(masked, 'http')
+    stream_spans = find_named_blocks(masked, 'stream')
+    blocks = []
+    for m in re.finditer(r'\bserver\b[ \t]*\{', masked):
+        ob = m.end() - 1; cb = match_brace(masked, ob)
+        if cb == -1: continue
+        if any(a <= m.start() <= c for a, b, c in stream_spans): continue
+        if http_spans and not any(a < m.start() < c for a, b, c in http_spans): continue
+        blocks.append((m.start(), ob, cb))
+    total += len(blocks)
+    new_text = text
+    for start, ob, cb in reversed(blocks):
+        inner = new_text[ob + 1:cb]
+        minner = mask_comments_strings(inner)
+        fm = FPM_PASS.search(minner)
+        if not fm: continue                       # not a PHP server -> nothing to forward
+        if LOC_PAT.search(minner): continue       # already inside this server
+        target = fm.group(1).strip()
+        line_start = new_text.rfind('\n', 0, start) + 1
+        leading = re.match(r'[ \t]*', new_text[line_start:start]).group(0)
+        indent = leading + '    '
+        new_text = new_text[:cb] + our_fpm_block(indent, target) + new_text[cb:]
+        injected += 1
+    if new_text != orig[path]:
+        backup(path)
+        with open(path, 'w') as f: f.write(new_text)
+        changed += 1
+
+if injected:
+    print("OK files=%d blocks=%d injected=%d" % (changed, total, injected))
+elif total:
+    print("NO_PHP_SERVER")
+else:
+    print("NO_SERVER")
+PYEOF
+  out=$(python3 "$py_script" "$NGINX_CONF" 2>&1) || {
+    rm -f "$py_script"; warn "php-fpm_status check failed: $out"; return 0
+  }
+  rm -f "$py_script"
+  token=${out%% *}
+  case "$token" in
+    OK)
+      info "PHP-FPM status: added /php-fpm_status forwarding ✓ ($out)"
+      info "→ panel FPM 活跃/上限 reads http://127.0.0.1/php-fpm_status (loopback only)"
+      ;;
+    ALREADY_PRESENT)
+      info "PHP-FPM status: /php-fpm_status already configured, skipping ✓"
+      ;;
+    NO_PHP_SERVER)
+      info "PHP-FPM status: no PHP/fastcgi_pass server block found; nothing to wire (FPM panel will show —/—)"
+      ;;
+    NO_PHP)
+      info "PHP-FPM status: no fastcgi_pass anywhere; PHP-FPM not evidently used, skipping (FPM panel will show —/—)"
+      ;;
+    NO_SERVER)
+      info "PHP-FPM status: no server{} block; skipping"
+      ;;
+    *)
+      warn "php-fpm_status check: unexpected output: $out"
+      ;;
+  esac
+
+  # PHP-FPM pool side: pm.status_path must be /php-fpm_status for FastCGI to
+  # emit a status page at all. We do NOT auto-edit pools; check + instruct.
+  local pool_paths pool_found=""
+  pool_paths="$(printf '%s\n' \
+    /usr/local/php/etc/php-fpm.conf \
+    /usr/local/php/etc/php-fpm.d/*.conf \
+    /etc/php-fpm.conf \
+    /etc/php-fpm.d/*.conf \
+    /etc/php/*/fpm/php-fpm.conf \
+    /etc/php/*/fpm/pool.d/*.conf 2>/dev/null)"
+  if printf '%s\n' "$pool_paths" | tr '\n' '\0' | xargs -0 -r grep -hsE '^[[:space:]]*pm\.status_path[[:space:]]*=[[:space:]]*/php-fpm_status[[:space:]]*$' 2>/dev/null | grep -q .; then
+    pool_found=1
+  fi
+  if [ -n "$pool_found" ]; then
+    info "PHP-FPM pm.status_path = /php-fpm_status ✓"
+  else
+    warn "PHP-FPM pm.status_path = /php-fpm_status not found in scanned pool configs."
+    echo "    Add to your PHP-FPM pool (e.g. php-fpm.conf or php-fpm.d/*.conf, inside the [pool] section):"
+    echo "      pm.status_path = /php-fpm_status"
+    echo "    then restart/reload PHP-FPM (e.g. systemctl restart php-fpm; or 'kill -USR2' on php-fpm master)."
+  fi
 }
 
 # ----- nginx test & reload -------------------------------------------------

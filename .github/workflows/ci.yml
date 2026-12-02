@@ -89,6 +89,10 @@ jobs:
         run: python3 test/v2/install_helper_contract_test.py
       - name: Check install vhost patch
         run: python3 test/v2/install_vhost_patch_test.py
+      - name: Check install PHP-FPM status wiring
+        # The panel's FPM 活跃/上限 card scrapes /php-fpm_status; installer
+        # must add the nginx forwarding when absent (loopback-only).
+        run: python3 test/v2/install_php_fpm_status_test.py
       - name: Factory rules battery
         # The WAF rule set is a security baseline; a regression in any rule's
         # pattern, action, or priority must be caught before it ships.
