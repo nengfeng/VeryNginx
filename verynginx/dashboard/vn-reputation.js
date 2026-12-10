@@ -407,6 +407,9 @@
     view('signalLabel', signalLabel);
     view('repWhitelistToggle', repWhitelistToggle);
 
+    // Shared keyboard + focus lifecycle; previously only @click.self closed it.
+    shared.bindModal(repDetailModal, { label: 'IP 声誉详情' });
+
     // Wipe per-session reputation data on logout.
     shared.onLogout(() => {
       repStats.value = null;

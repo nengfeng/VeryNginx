@@ -320,6 +320,8 @@
       inputLabel: '',
       inputValue: '',
       inputExpected: '',
+      confirmLabel: '确认',
+      cancelLabel: '取消',
     });
     view('confirmModal', confirmModal);
 
@@ -342,6 +344,8 @@
       confirmModal.inputExpected = (o.inputExpected === undefined || o.inputExpected === null)
           ? '' : String(o.inputExpected);
       confirmModal.inputValue = '';
+      confirmModal.confirmLabel = o.confirmLabel || '确认';
+      confirmModal.cancelLabel = o.cancelLabel || '取消';
       confirmModal.show = true;
     }
 
@@ -1132,11 +1136,11 @@
         } else if (e.key === 'ArrowRight') {
           e.preventDefault();
           const next = keys[(idx + 1) % Math.max(keys.length, 1)];
-          if (next) document.querySelector(`th[data-sort-col="${CSS.escape(next)}"]`)?.focus();
+          if (next) table.querySelector(`th[data-sort-col="${CSS.escape(next)}"]`)?.focus();
         } else if (e.key === 'ArrowLeft') {
           e.preventDefault();
           const prev = keys[(idx - 1 + Math.max(keys.length, 1)) % Math.max(keys.length, 1)];
-          if (prev) document.querySelector(`th[data-sort-col="${CSS.escape(prev)}"]`)?.focus();
+          if (prev) table.querySelector(`th[data-sort-col="${CSS.escape(prev)}"]`)?.focus();
         }
       });
     }
@@ -1409,6 +1413,11 @@
     view('mbRawToRows', mbRawToRows);
     view('mbApply', mbApply);
 
+    // Shared keyboard + focus lifecycle for the condition builder (opened
+    // inside WAF / frequency / config editors); it previously lacked
+    // Escape, focus trapping, return-focus and dialog naming.
+    bindModal(mb, { label: '条件构建器' });
+
     // ---- Table accessible names ----
     // 54 tables, mostly built inline in the template with no caption. Rather
     // than hand-name every one (and forget the next), derive a name from the
@@ -1502,6 +1511,10 @@
           Vue.nextTick(() => {
             const overlay = topModalOverlay();
             if (!overlay) return;
+            const dialog = overlay.querySelector('.modal') || overlay.querySelector('.cmd-palette') || overlay.querySelector('.intro-card') || overlay;
+            if (!dialog.hasAttribute('aria-labelledby') && !dialog.hasAttribute('aria-label')) {
+              dialog.setAttribute('aria-label', opts.label || '对话框');
+            }
             // Track user edits inside this dialog so the navigation guard can
             // warn before discarding half-filled forms. Confirm dialogs opt
             // out (their input is a typed confirmation, not content).

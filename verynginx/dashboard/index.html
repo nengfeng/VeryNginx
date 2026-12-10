@@ -10,7 +10,7 @@
 <!-- Vue 3: vendored local copy with SRI (no CDN fallback - would be blocked by the
      page CSP script-src 'self' and is an unnecessary supply-chain surface) -->
 <script src="/verynginx/static/vue.global.prod.js?v=2.3.2-1" integrity="sha384-yrrm1s9PCS0I4n39ldjMqQlTorYls89GAS3wXVJooje/BSWnC2vTgky2LIyzRLEo" crossorigin="anonymous"></script>
-  <link rel="stylesheet" href="/verynginx/static/style.css?v=2.3.2-4">
+  <link rel="stylesheet" href="/verynginx/static/style.css?v=2.3.2-5">
 </head>
 <body>
 
@@ -19,7 +19,9 @@
        readers announce toasts as they are appended. aria-atomic=false keeps a
        new toast from re-reading the whole stack. -->
   <transition-group name="toastfx" tag="div" class="toast-stack" aria-live="polite" aria-atomic="false">
-    <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type">
+    <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type"
+         :role="t.type === 'error' ? 'alert' : 'status'"
+         :aria-live="t.type === 'error' ? 'assertive' : 'polite'">
       <span class="toast-msg">{{ t.msg }}</span>
       <button v-if="t.actionLabel" class="toast-action" @click="t.onAction && t.onAction(); dismissToast(t.id)">{{ t.actionLabel }}</button>
       <button class="toast-close" @click="dismissToast(t.id)" title="关闭" aria-label="关闭通知">×</button>
@@ -381,20 +383,25 @@
             <strong>后端与容量</strong>
             <span style="font-size:11px;color:var(--muted)">FPM 池 / 磁盘 / 日志增长</span>
           </div>
+          <div v-if="live.backend.fpm.available === false" class="error" style="margin-bottom:8px" role="alert">
+            FPM 状态不可用<span v-if="live.backend.fpm.error">: {{ live.backend.fpm.error }}</span>
+            <div style="font-size:12px;margin-top:4px;color:var(--muted)">检查 <code>pm.status_path</code>、loopback <code>/php-fpm_status</code> 转发与 PHP-FPM 运行状态。</div>
+          </div>
           <div class="grid grid-4 mb-8">
             <div class="stat-card" style="padding:8px">
-              <div class="stat-label">FPM 活跃/上限</div>
+              <div class="stat-label" :title="'撞顶次数 max_children_reached=' + (live.backend.fpm.max_children_reached || 0)">FPM 活跃/历史峰值</div>
               <div class="stat-value" style="font-size:18px"
-                   :class="{'val-danger': (live.backend.fpm.active_processes || 0) > (live.backend.fpm.max_active_processes || 300) * 0.8}">
+                   :class="{'val-danger': (live.backend.fpm.max_children_reached || 0) > 0}">
                 {{ live.backend.fpm.active_processes != null ? live.backend.fpm.active_processes : '—' }}
-                <span style="font-size:12px;color:var(--muted)">/ {{ live.backend.fpm.max_active_processes || '—' }}</span>
+                <span style="font-size:12px;color:var(--muted)">/ {{ live.backend.fpm.max_active_processes != null ? live.backend.fpm.max_active_processes : '—' }}</span>
               </div>
             </div>
             <div class="stat-card" style="padding:8px">
-              <div class="stat-label">FPM 监听队列（峰值）</div>
+              <div class="stat-label">FPM 监听队列（当前/峰值）</div>
               <div class="stat-value" style="font-size:18px"
-                   :class="{'val-danger': (live.backend.fpm.max_listen_queue||0) > 0}">
-                {{ live.backend.fpm.max_listen_queue != null ? live.backend.fpm.max_listen_queue : '—' }}
+                   :class="{'val-danger': (live.backend.fpm.listen_queue||0) > 0}">
+                {{ live.backend.fpm.listen_queue != null ? live.backend.fpm.listen_queue : '—' }}
+                <span style="font-size:12px;color:var(--muted)">/ {{ live.backend.fpm.max_listen_queue != null ? live.backend.fpm.max_listen_queue : '—' }}</span>
               </div>
             </div>
             <div class="stat-card" style="padding:8px">
@@ -956,7 +963,7 @@
         <!-- Rule List -->
         <div v-if="wafTab==='rules' && wafRuleView==='list'">
           <details class="page-desc"><summary>说明</summary><div>查看所有已配置的 WAF 规则，可按分类和严重级别筛选。点击名称进入编辑，点击启用/禁用徽章可快速切换规则状态。</div></details>
-          <div v-if="wafError" class="error" style="margin-bottom:8px">{{ wafError }}</div>
+          <div v-if="wafError" class="error" role="alert" style="margin-bottom:8px">{{ wafError }}</div>
           <!-- Factory drift notice: rendered only when GET /waf/rules/factory-drift
                reports divergence; silent (nothing rendered) on 0 drift or any failure. -->
           <div v-if="wafDrift" style="margin-bottom:8px;padding:8px 14px;background:rgba(244,162,97,.08);border:1px solid var(--warning);border-radius:6px;font-size:13px">
@@ -987,16 +994,29 @@
              </select>
              <input v-model="wafRulesTbl.state.filter" class="tbl-filter" style="flex:1;min-width:160px;margin-bottom:0" placeholder="过滤当前页规则（名称/分类/标签…）">
           </div>
-          <div v-if="wafSelectedIds.length" class="flex mb-8" style="gap:8px;align-items:center">
-            <span style="font-size:13px">已选 {{ wafSelectedIds.length }} 条</span>
+          <div v-if="wafSelectedIds.length" class="mb-8" style="gap:8px;align-items:center;display:flex;flex-wrap:wrap">
+            <span style="font-size:13px">
+              已选 {{ wafSelectedIds.length }} 条
+              <span v-if="wafSelectedHiddenCount" style="color:var(--warning)">（{{ wafSelectedIds.length - wafSelectedHiddenCount }} 条当前可见，{{ wafSelectedHiddenCount }} 条不可见）</span>
+            </span>
             <button class="primary small" :disabled="wafBulkBusy" @click="wafBulkEnable"><span v-if="wafBulkBusy" class="spinner"></span>批量启用 ({{ wafSelectedIds.length }})</button>
             <button class="danger small" :disabled="wafBulkBusy" @click="wafBulkDisable"><span v-if="wafBulkBusy" class="spinner"></span>批量禁用 ({{ wafSelectedIds.length }})</button>
-            <button class="outline small" @click="wafSelectedIds = []">清除选择</button>
+            <button class="outline small" @click="wafSelectedIds = [];wafBulkFailures=[]">清除选择</button>
+          </div>
+          <div v-if="wafBulkFailures.length" class="error" role="alert" style="margin-bottom:8px;font-size:12px">
+            <strong>失败 {{ wafBulkFailures.length }} 条：</strong>
+            <ul style="margin:6px 0;padding-left:18px">
+              <li v-for="f in wafBulkFailures.slice(0, 5)" :key="f.id">
+                <code>{{ f.id }}</code> <span v-if="f.name && f.name !== f.id">{{ f.name }}</span>: {{ f.error }}
+              </li>
+            </ul>
+            <div v-if="wafBulkFailures.length > 5" style="color:var(--muted)">还有 {{ wafBulkFailures.length - 5 }} 条…</div>
+            <button type="button" class="outline small" :disabled="wafBulkBusy" @click="wafBulkRetry">重试失败 {{ wafBulkFailures.length }} 条</button>
           </div>
           <div style="overflow-x:auto">
             <table>
                <thead><tr>
-                 <th scope="col" style="width:44px"><input type="checkbox" :checked="wafAllSelected" title="全选当前页" @change="wafToggleSelectAll"></th>
+                 <th scope="col" style="width:44px"><input type="checkbox" :checked="wafAllSelected" :indeterminate.prop="wafSelectionIndeterminate" title="全选当前页" aria-label="全选当前页" @change="wafToggleSelectAll"></th>
                  <th scope="col" style="width:76px" class="sortable" tabindex="0" data-sort-col="enable" :aria-sort="ariaSort(wafRulesTbl,'enable')" @click="wafRulesTbl.sortBy('enable')">启用 <span v-if="wafRulesTbl.state.sortKey==='enable'" class="sort-ind">{{ wafRulesTbl.state.sortDir===1?'▲':'▼' }}</span></th>
                  <th scope="col" class="sortable" tabindex="0" data-sort-col="name" :aria-sort="ariaSort(wafRulesTbl,'name')" @click="wafRulesTbl.sortBy('name')">名称 <span v-if="wafRulesTbl.state.sortKey==='name'" class="sort-ind">{{ wafRulesTbl.state.sortDir===1?'▲':'▼' }}</span></th>
                  <th scope="col" style="width:80px" class="sortable" tabindex="0" data-sort-col="category" :aria-sort="ariaSort(wafRulesTbl,'category')" @click="wafRulesTbl.sortBy('category')">分类 <span v-if="wafRulesTbl.state.sortKey==='category'" class="sort-ind">{{ wafRulesTbl.state.sortDir===1?'▲':'▼' }}</span></th>
@@ -1015,7 +1035,7 @@
                    </template>
                  </td></tr>
                  <tr v-for="r in wafRulesTbl.rows" :key="r.id">
-                  <td style="text-align:center"><input type="checkbox" :value="r.id" v-model="wafSelectedIds"></td>
+                  <td style="text-align:center"><input type="checkbox" :value="r.id" v-model="wafSelectedIds" :aria-label="'选择规则 ' + (r.name || r.id)"></td>
                   <td style="text-align:center">
                     <span class="tag" :class="r.enable !== false ? 'tag-ok' : 'tag-warn'"
                           :style="{cursor: 'pointer'}"
@@ -2178,7 +2198,7 @@
       <div v-if="page==='kb'">
         <h2 class="page-title">内核 IP 封禁</h2>
         <details class="page-desc"><summary>说明</summary><div>把屡教不改的恶意 IP 直接封在系统内核层，比应用层拦截更快、更省资源。配合扫描器和 CC 规则自动晋升，通常只需关注「封禁中」页是否有异常条目。</div></details>
-        <div v-if="kbError" class="error" style="margin-bottom:8px">{{ kbError }}</div>
+        <div v-if="kbError" class="error" role="alert" style="margin-bottom:8px">{{ kbError }}</div>
           <div v-if="kbBusy" class="empty" style="text-align:left;padding:8px 0">处理中…</div>
 
         <!-- Status cards -->
@@ -2380,21 +2400,28 @@
         <div class="card mb-16">
           <h3 style="font-size:14px;margin-bottom:8px">手动封禁</h3>
           <div class="flex" style="gap:8px;align-items:center;flex-wrap:wrap">
-            <input v-model="kbNewIP" placeholder="要封禁的 IP" style="width:180px"
+            <label for="kb-new-ip" style="font-size:12px;color:var(--muted)">IP</label>
+            <input id="kb-new-ip" v-model="kbNewIP" placeholder="要封禁的 IP" style="width:180px"
               :style="{borderColor: kbNewIPErr ? 'var(--danger)' : ''}"
+              :aria-invalid="!!kbNewIPErr"
+              :aria-describedby="kbNewIPErr ? 'kb-new-ip-err' : null"
               @input="kbNewIPErr = ''"
               @blur="kbNewIPErr = kbNewIP.trim() && !isValidIpLiteral(kbNewIP.trim(), false) ? 'IP 格式无效' : ''">
-            <div v-if="kbNewIPErr" style="font-size:11px;color:var(--danger);margin-top:2px">{{ kbNewIPErr }}</div>
-            <select v-model="kbNewPolicy" style="width:120px">
+            <div v-if="kbNewIPErr" id="kb-new-ip-err" role="alert" style="font-size:11px;color:var(--danger);margin-top:2px">{{ kbNewIPErr }}</div>
+            <label for="kb-new-policy" style="font-size:12px;color:var(--muted)">策略</label>
+            <select id="kb-new-policy" v-model="kbNewPolicy" style="width:120px">
               <option value="scanner">扫描器</option>
               <option value="cc">CC</option>
               <option value="manual">手动</option>
             </select>
-            <input v-model.number="kbNewTTL" placeholder="TTL (秒)" type="number" min="60" style="width:100px"
+            <label for="kb-new-ttl" style="font-size:12px;color:var(--muted)">TTL (秒)</label>
+            <input id="kb-new-ttl" v-model.number="kbNewTTL" placeholder="TTL (秒)" type="number" min="60" style="width:100px"
               :style="{borderColor: kbNewTTLErr ? 'var(--danger)' : ''}"
+              :aria-invalid="!!kbNewTTLErr"
+              :aria-describedby="kbNewTTLErr ? 'kb-new-ttl-err' : null"
               @input="kbNewTTLErr = ''"
-              @blur="kbNewTTLErr = (kbNewTTL < 60) ? '最少 60 秒' : ''">
-            <div v-if="kbNewTTLErr" style="font-size:11px;color:var(--danger);margin-top:2px">{{ kbNewTTLErr }}</div>
+              @blur="kbNewTTLErr = (!Number.isInteger(kbNewTTL) || kbNewTTL < 60) ? '请输入整数秒数，最少 60 秒' : ''">
+            <div v-if="kbNewTTLErr" id="kb-new-ttl-err" role="alert" style="font-size:11px;color:var(--danger);margin-top:2px">{{ kbNewTTLErr }}</div>
             <button class="small primary" :disabled="kbBusy" @click="kbPromote"><span v-if="kbBusy" class="spinner"></span>封禁 IP</button>
           </div>
         </div>
@@ -2465,7 +2492,7 @@
           <input v-model="kbEntriesTbl.state.filter" class="tbl-filter" placeholder="过滤当前页条目（IP/来源/模式…）">
           <div v-if="!kbEntries.length" class="empty">
             <span v-if="kbFilterPolicy || kbFilterIP">无匹配当前过滤 (策略: {{ kbFilterPolicy || '全部' }}, IP: {{ kbFilterIP || '全部' }})</span>
-            <span v-else>暂无正在封禁的 IP。<button type="button" class="linklike" @click="navigateTo('kb')">查看候选 IP</button></span>
+            <span v-else>暂无正在封禁的 IP。<button type="button" class="linklike" @click="kbTab='candidates';loadKbCandidates()">查看候选 IP</button></span>
           </div>
           <div v-else-if="!kbEntriesTbl.rows.length" class="empty">无匹配当前过滤。</div>
            <table v-else class="data-table">
@@ -3026,8 +3053,8 @@
 
   <!-- Unified Confirm Modal -->
   <div class="modal-overlay" v-if="confirmModal.show" @click.self="confirmModalCancel">
-    <div class="modal" role="dialog" aria-modal="true" style="max-width:480px">
-      <h3 :style="{color: confirmModal.type==='danger' ? 'var(--danger)' : confirmModal.type==='warning' ? 'var(--warning)' : 'var(--primary)'}">{{ confirmModal.title }}</h3>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" style="max-width:480px">
+      <h3 id="confirm-modal-title" :style="{color: confirmModal.type==='danger' ? 'var(--danger)' : confirmModal.type==='warning' ? 'var(--warning)' : 'var(--primary)'}">{{ confirmModal.title }}</h3>
       <div v-if="confirmModal.message" style="font-size:14px;color:var(--text);margin:12px 0;white-space:pre-wrap">{{ confirmModal.message }}</div>
       <div v-if="confirmModal.requireInput" class="field" style="margin-top:16px">
         <label style="font-size:13px;color:var(--muted)" for="f--confirmModalinputLabel-">{{ confirmModal.inputLabel }}</label>
@@ -3035,8 +3062,8 @@
         <div style="font-size:11px;color:var(--muted);margin-top:4px">请输入: <code>{{ confirmModal.inputExpected }}</code></div>
       </div>
       <div class="modal-actions" style="margin-top:16px">
-        <button class="outline" @click="confirmModalCancel">取消</button>
-        <button :class="confirmModal.type==='danger' ? 'danger' : confirmModal.type==='warning' ? 'primary' : 'primary'" @click="confirmModalOk">确认</button>
+        <button class="outline" @click="confirmModalCancel">{{ confirmModal.cancelLabel || '取消' }}</button>
+        <button :class="confirmModal.type==='danger' ? 'danger' : confirmModal.type==='warning' ? 'primary' : 'primary'" @click="confirmModalOk">{{ confirmModal.confirmLabel || '确认' }}</button>
       </div>
     </div>
   </div>
@@ -3081,8 +3108,8 @@
 
   <!-- Visual matcher builder (shared by WAF / frequency / config editors) -->
   <div class="modal-overlay" v-if="mb.show" @click.self="mb.show=false">
-    <div class="modal" role="dialog" aria-modal="true" style="max-width:720px">
-      <h3>条件构建器</h3>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="matcher-builder-title" style="max-width:720px">
+      <h3 id="matcher-builder-title">条件构建器</h3>
       <div class="tabs mb-8">
         <button type="button" :class="{active:mb.mode==='visual'}" @click="mbMode('visual')">可视化</button>
         <button type="button" :class="{active:mb.mode==='json'}" @click="mbMode('json')">JSON</button>
@@ -3090,8 +3117,8 @@
 
       <div v-if="mb.mode==='visual'">
         <div class="field mb-8">
-          <label>条件组合</label>
-          <select v-model="mb.logic" @change="mbEmit()" style="width:220px" title="single=单个条件；AND/OR/NOT=把下面所有条件组合成一个 Composite">
+          <label for="mb-logic">条件组合</label>
+          <select id="mb-logic" v-model="mb.logic" @change="mbEmit()" style="width:220px" title="single=单个条件；AND/OR/NOT=把下面所有条件组合成一个 Composite">
             <option value="single">单条件</option>
             <option value="AND">全部满足 (AND)</option>
             <option value="OR">任一满足 (OR)</option>
@@ -3102,9 +3129,9 @@
           <div class="mb-row-head">
             <strong>条件 {{ i+1 }}</strong>
             <span class="flex gap-8">
-              <button type="button" class="linklike" @click="mbMoveRow(i,-1)" :disabled="i===0">↑</button>
-              <button type="button" class="linklike" @click="mbMoveRow(i,1)" :disabled="i===mb.rows.length-1">↓</button>
-              <button type="button" class="linklike" @click="mbRemoveRow(i)" :disabled="mb.rows.length<=1">删除</button>
+              <button type="button" class="linklike" @click="mbMoveRow(i,-1)" :disabled="i===0" :aria-label="'上移第 ' + (i+1) + ' 条条件'">↑</button>
+              <button type="button" class="linklike" @click="mbMoveRow(i,1)" :disabled="i===mb.rows.length-1" :aria-label="'下移第 ' + (i+1) + ' 条条件'">↓</button>
+              <button type="button" class="linklike" @click="mbRemoveRow(i)" :disabled="mb.rows.length<=1" :aria-label="'删除第 ' + (i+1) + ' 条条件'">删除</button>
             </span>
           </div>
           <div class="grid grid-3 mb-8">
@@ -3147,11 +3174,12 @@
 
       <div v-else class="field">
         <label for="mb-json">匹配器 JSON（可手改，切回「可视化」会尝试解析）</label>
-        <textarea id="mb-json" v-model="mb.json" spellcheck="false" class="code-editor" style="min-height:220px"></textarea>
+        <textarea id="mb-json" v-model="mb.json" spellcheck="false" class="code-editor" style="min-height:220px"
+                  :aria-invalid="!!mb.error" aria-describedby="mb-error"></textarea>
         <button type="button" class="linklike" @click="mbRawToRows()">解析到可视化</button>
       </div>
 
-      <div class="error" v-if="mb.error" style="margin-bottom:8px">{{ mb.error }}</div>
+      <div id="mb-error" class="error" v-if="mb.error" role="alert" style="margin-bottom:8px">{{ mb.error }}</div>
       <div class="modal-actions">
         <button class="outline" @click="mb.show=false">取消</button>
         <button class="primary" @click="mbApply()">应用到编辑器</button>
@@ -3161,15 +3189,15 @@
 
 </template>
 </div>
-  <script src="/verynginx/static/vn-common.js?v=2.3.2-4"></script>
+  <script src="/verynginx/static/vn-common.js?v=2.3.2-5"></script>
   <script src="/verynginx/static/vn-dashboard.js?v=2.3.2-4"></script>
   <script src="/verynginx/static/vn-config.js?v=2.3.2-2"></script>
-  <script src="/verynginx/static/vn-waf.js?v=2.3.2-5"></script>
+  <script src="/verynginx/static/vn-waf.js?v=2.3.2-6"></script>
   <script src="/verynginx/static/vn-frequency.js?v=2.3.2-3"></script>
   <script src="/verynginx/static/vn-iploc.js?v=2.3.2-1"></script>
-  <script src="/verynginx/static/vn-reputation.js?v=2.3.2-2"></script>
+  <script src="/verynginx/static/vn-reputation.js?v=2.3.2-3"></script>
   <script src="/verynginx/static/vn-advanced.js?v=2.3.2-1"></script>
-  <script src="/verynginx/static/vn-kb.js?v=2.3.2-10"></script>
+  <script src="/verynginx/static/vn-kb.js?v=2.3.2-11"></script>
   <script src="/verynginx/static/app.js?v=2.3.2-1"></script>
   <!-- ?v= 与 VERSION 同步 bump：资源 URL 变化强制浏览器取新文件，杜绝“新 HTML + 旧 JS”混版（新按钮点击无反应类问题） -->
 </body>

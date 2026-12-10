@@ -322,3 +322,13 @@ details.page-desc>div{color:var(--muted)}
 .intro-desc{font-size:14px;color:var(--muted);line-height:1.7;margin-bottom:24px}
 .intro-footer{display:flex;gap:8px;align-items:center}
 @media(max-width:520px){.intro-card{padding:20px}.intro-title{font-size:17px}}
+
+/* Respect user motion preferences; retain non-animated state feedback. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

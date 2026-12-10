@@ -47,7 +47,20 @@
     const kbNewPolicy = ref('scanner');
     const kbNewTTL = ref(300);
     const kbNewTTLErr = ref('');
-    const kbError = ref('');
+    // Per-region loading errors: one failing tab must not be cleared or
+    // overwritten by an unrelated successful request. `kbError` remains a
+    // computed combined view for the shared page banner.
+    const kbStatusError = ref('');
+    const kbEntriesError = ref('');
+    const kbCandidatesError = ref('');
+    const kbTimelineError = ref('');
+    const kbError = computed(() => {
+      const errs = [kbStatusError.value];
+      if (kbTab.value === 'entries') errs.push(kbEntriesError.value);
+      else if (kbTab.value === 'candidates') errs.push(kbCandidatesError.value);
+      else if (kbTab.value === 'timeline') errs.push(kbTimelineError.value);
+      return errs.filter(Boolean).join('；');
+    });
     const kbBusy = ref(false);
     const kbFilterPolicy = ref('');
     const kbFilterState = ref('');
@@ -220,8 +233,17 @@
       kbDetail.show = true;
     }
     function kbReloadList() {
-      if (kbTab.value === 'entries') loadKbEntries();
-      else if (kbTab.value === 'candidates') loadKbCandidates();
+      kbStatusError.value = '';
+      if (kbTab.value === 'entries') {
+        kbEntriesError.value = '';
+        loadKbEntries();
+      } else if (kbTab.value === 'candidates') {
+        kbCandidatesError.value = '';
+        loadKbCandidates();
+      } else if (kbTab.value === 'timeline') {
+        kbTimelineError.value = '';
+        loadKbTimeline();
+      }
     }
 
 
@@ -284,18 +306,22 @@
 
     // ---- Kernel Blocking ----
     async function loadKbData() {
-      kbError.value = '';
+      kbStatusError.value = '';
+      kbEntriesError.value = '';
+      kbCandidatesError.value = '';
+      kbTimelineError.value = '';
       const statusRequest = (async () => {
         try {
           const d = await api('GET', '/verynginx/kernel-blocking/status');
           if (d.ret === 'success') {
+            kbStatusError.value = '';
             kbStatus.value = Object.assign({}, kbStatus.value, d.data || {});
             kbSyncFormFromStatus();
           } else {
-            kbError.value = d.message || '状态加载失败';
+            kbStatusError.value = d.message || '状态加载失败';
           }
         } catch (e) {
-          kbError.value = e.message;
+          kbStatusError.value = e.message;
         }
       })();
       let tabRequest;
@@ -308,6 +334,7 @@
 
     async function loadKbEntries(cursor) {
       const tok = gKbEntries.mark();
+      kbEntriesError.value = '';
       try {
         let url = '/verynginx/kernel-blocking/entries?page_size=50';
         if (cursor) url += '&cursor=' + cursor;
@@ -316,14 +343,15 @@
         const d = await api('GET', url);
         if (!gKbEntries.isCurrent(tok)) return;
         if (d.ret === 'success') {
+          kbEntriesError.value = '';
           kbEntriesCurrentCursor.value = cursor || null;
           if (!cursor) kbEntriesPrev.value = [];
           kbEntries.value = asList(d.data.entries);
           kbEntriesNext.value = d.data.next_cursor;
         } else {
-          kbError.value = d.message || '条目加载失败';
+          kbEntriesError.value = d.message || '条目加载失败';
         }
-      } catch (e) { if (gKbEntries.isCurrent(tok)) kbError.value = e.message; }
+      } catch (e) { if (gKbEntries.isCurrent(tok)) kbEntriesError.value = e.message; }
     }
 
     function kbEntriesPageNext() {
@@ -339,6 +367,7 @@
 
     async function loadKbCandidates(cursor) {
       const tok = gKbCandidates.mark();
+      kbCandidatesError.value = '';
       try {
         let url = '/verynginx/kernel-blocking/candidates?page_size=50';
         if (cursor) url += '&cursor=' + cursor;
@@ -347,14 +376,15 @@
         const d = await api('GET', url);
         if (!gKbCandidates.isCurrent(tok)) return;
         if (d.ret === 'success') {
+          kbCandidatesError.value = '';
           kbCandidatesCurrentCursor.value = cursor || null;
           if (!cursor) kbCandidatesPrev.value = [];
           kbCandidates.value = asList(d.data.entries);
           kbCandidatesNext.value = d.data.next_cursor;
         } else {
-          kbError.value = d.message || '候选加载失败';
+          kbCandidatesError.value = d.message || '候选加载失败';
         }
-      } catch (e) { if (gKbCandidates.isCurrent(tok)) kbError.value = e.message; }
+      } catch (e) { if (gKbCandidates.isCurrent(tok)) kbCandidatesError.value = e.message; }
     }
 
     function kbCandidatesPageNext() {
@@ -370,6 +400,7 @@
 
     async function loadKbTimeline() {
       const tok = gKbTimeline.mark();
+      kbTimelineError.value = '';
       try {
         let url = '/verynginx/audit?limit=' + shared.AUDIT_LIMIT;
         if (kbTimelineFilter.value) {
@@ -382,12 +413,13 @@
         const d = await api('GET', url);
         if (!gKbTimeline.isCurrent(tok)) return;
         if (d.ret === 'success') {
+          kbTimelineError.value = '';
           const all = d.data || [];
           kbTimeline.value = all;
         } else {
-          kbError.value = d.message || '时间线加载失败';
+          kbTimelineError.value = d.message || '时间线加载失败';
         }
-      } catch (e) { if (gKbTimeline.isCurrent(tok)) kbError.value = e.message; }
+      } catch (e) { if (gKbTimeline.isCurrent(tok)) kbTimelineError.value = e.message; }
     }
 
     // Reload timeline when the filter changes while on the timeline tab
@@ -573,14 +605,19 @@
     const undoToast = showUndoToast;
 
     async function kbPromote() {
-      if (!kbNewIP.value) { showToast('请输入 IP', 'error'); return; }
+      kbNewIPErr.value = '';
+      kbNewTTLErr.value = '';
+      if (!(kbNewIP.value || '').trim()) { kbNewIPErr.value = '请输入 IP'; showToast('请输入 IP', 'error'); return; }
       // Client-side IP format validation (IPv4/IPv6 literal)
       const ip = kbNewIP.value.trim();
-      if (!isValidIpLiteral(ip, false)) { showToast('IP 格式无效: ' + ip, 'error'); return; }
-      // An empty/zero TTL would be coerced server-side to 86400s (24h). Default
-      // to a safe short TTL instead of silently amplifying the block window.
+      if (!isValidIpLiteral(ip, false)) { kbNewIPErr.value = 'IP 格式无效'; showToast('IP 格式无效: ' + ip, 'error'); return; }
       const ttlNum = Number(kbNewTTL.value);
-      const ttl = (ttlNum && ttlNum > 0) ? ttlNum : 300;
+      if (!Number.isInteger(ttlNum) || ttlNum < 60) {
+        kbNewTTLErr.value = '请输入整数秒数，最少 60 秒';
+        showToast(kbNewTTLErr.value, 'error');
+        return;
+      }
+      const ttl = ttlNum;
       const policy = kbNewPolicy.value;
       if (!await showConfirm({
         title: '手动封禁 IP',
@@ -588,6 +625,7 @@
           + `${policy === 'manual' ? '手动封禁：仅由管理员操作，不受扫描器/CC 规则影响。' : '自动策略：该 IP 会被加入 ' + policy + ' 集合，在 TTL 到期后自动解除。'}`
           + '\n封禁期间该 IP 的所有流量将被 nftables DROP。',
         type: 'danger',
+        confirmLabel: '封禁',
       })) return;
       kbBusy.value = true;
       try {

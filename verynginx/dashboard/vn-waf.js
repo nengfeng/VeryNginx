@@ -7,7 +7,7 @@
     window.VN.modules = window.VN.modules || {};
 
     window.VN.modules['vnwaf'] = function createvnwafModule(shared) {
-        const { ctx, view, api, store, page, showToast, showUndoToast, showConfirm, validateMatcherIps, asList, mbBindTarget } = shared;
+        const { ctx, view, api, store, page, showToast, showConfirm, validateMatcherIps, asList, mbBindTarget } = shared;
         // Vue Composition API
         const { reactive, ref, computed, watch } = Vue;
 
@@ -1018,16 +1018,15 @@
           + `此规则当前命中 ${rule.hit_count || 0} 次，停用或删除后命中统计将停止累计。\n`
           + '删除后无法通过界面恢复，但可在历史记录中回滚到上一版本。',
         type: 'danger',
+        confirmLabel: '删除',
       })) return;
       wafDeleteBusy.value = true;
       try {
         const d = await api('DELETE', '/verynginx/waf/rules/' + rule.id);
         if (d.ret === 'success') {
-          showUndoToast(`已删除规则 "${rule.name}"`, async () => {
-            // Re-create: re-apply from history if available, otherwise just notify.
-            showToast('WAF 规则撤销暂不支持直接恢复，请在历史中回滚', 'info');
-            await loadWafRules();
-          });
+          // No per-rule undo API; do not render a placeholder undo button.
+          // History rollback restores a whole-set snapshot, not only this rule.
+          showToast(`已删除规则 "${rule.name}"`, 'success');
           await loadWafRules();
         } else {
           wafError.value = d.message || 'Delete failed';
@@ -1097,14 +1096,30 @@
 
     // ---- Bulk enable/disable ----
     // Server exposes single-rule POST /waf/rules/:id/enable|disable; bulk mode
-    // loops it sequentially and reports a success/fail tally. Selection uses a
-    // plain checkbox-array v-model over rule ids.
+    // loops it sequentially, reports per-item failures + retry, and preserves
+    // failed selections. Selection uses a checkbox-array v-model over rule ids;
+    // hidden/off-page selections are called out before confirmation.
     const wafSelectedIds = ref([]);
     const wafBulkBusy = ref(false);
+    const wafBulkFailures = ref([]); // [{ id, name, error }]
+    const wafBulkRetryEnable = ref(true);
     const wafAllSelected = computed(() =>
       wafRulesTbl.rows.length > 0 &&
       wafRulesTbl.rows.every(r => wafSelectedIds.value.includes(r.id))
     );
+    const wafSelectedHiddenCount = computed(() => {
+      const visible = new Set(asList(wafRulesTbl.rows).map(r => r.id));
+      return wafSelectedIds.value.filter(id => !visible.has(id)).length;
+    });
+    const wafSelectionIndeterminate = computed(() => {
+      if (!wafRulesTbl.rows.length || wafAllSelected.value) return false;
+      const selected = new Set(wafSelectedIds.value);
+      return wafRulesTbl.rows.some(r => selected.has(r.id));
+    });
+    function wafRuleDisplayName(id) {
+      const rule = (wafRules.value || []).find(r => r && r.id === id);
+      return (rule && (rule.name || rule.id)) || id;
+    }
     function wafToggleSelectAll() {
       if (wafAllSelected.value) {
         const visible = new Set(wafRulesTbl.rows.map(r => r.id));
@@ -1118,33 +1133,53 @@
     async function wafBulkSetEnable(enable) {
       const ids = [...wafSelectedIds.value];
       if (!ids.length || wafBulkBusy.value) return;
+      const visible = new Set(wafRulesTbl.rows.map(r => r.id));
+      const hiddenCount = ids.filter(id => !visible.has(id)).length;
+      wafBulkRetryEnable.value = enable;
       if (!await showConfirm({
         title: enable ? '批量启用规则' : '批量禁用规则',
-        message: `${enable ? '启用' : '禁用'}选中的 ${ids.length} 条规则？${enable ? '启用后立即影响流量。' : ''}`,
+        message: `${enable ? '启用' : '禁用'}选中的 ${ids.length} 条规则？${enable ? '启用后立即影响流量。' : ''}`
+          + (hiddenCount ? `\n\n其中 ${hiddenCount} 条不在当前可见/过滤范围。` : ''),
         type: enable ? 'warning' : 'danger',
+        confirmLabel: enable ? '批量启用' : '批量禁用',
       })) return;
       wafBulkBusy.value = true;
-      let ok = 0, fail = 0;
+      const failed = [];
+      let ok = 0;
       try {
+        wafBulkFailures.value = [];
         for (const id of ids) {
           try {
             const d = await api('POST', '/verynginx/waf/rules/' + encodeURIComponent(id) + (enable ? '/enable' : '/disable'));
-            if (d.ret === 'success') ok++; else fail++;
-          } catch (e) { fail++; }
+            if (d.ret === 'success') {
+              ok++;
+            } else {
+              failed.push({ id, name: wafRuleDisplayName(id), error: d.message || d.err || '未知错误' });
+            }
+          } catch (e) {
+            failed.push({ id, name: wafRuleDisplayName(id), error: (e && e.message) || String(e) || '未知错误' });
+          }
         }
+        const fail = failed.length;
         showToast(`批量操作完成：成功 ${ok} 条` + (fail ? `，失败 ${fail} 条` : ''), fail ? 'warning' : 'success');
-        wafSelectedIds.value = [];
+        wafBulkFailures.value = failed;
+        wafSelectedIds.value = failed.map(f => f.id);
         await loadWafRules();
       } finally {
         wafBulkBusy.value = false;
       }
     }
+    const wafBulkRetry = () => wafBulkSetEnable(wafBulkRetryEnable.value);
     const wafBulkEnable = () => wafBulkSetEnable(true);
     const wafBulkDisable = () => wafBulkSetEnable(false);
     view('wafSelectedIds', wafSelectedIds);
     view('wafBulkBusy', wafBulkBusy);
+    view('wafBulkFailures', wafBulkFailures);
     view('wafAllSelected', wafAllSelected);
+    view('wafSelectedHiddenCount', wafSelectedHiddenCount);
+    view('wafSelectionIndeterminate', wafSelectionIndeterminate);
     view('wafToggleSelectAll', wafToggleSelectAll);
+    view('wafBulkRetry', wafBulkRetry);
     view('wafBulkEnable', wafBulkEnable);
     view('wafBulkDisable', wafBulkDisable);
     view('wafCategories', wafCategories);
