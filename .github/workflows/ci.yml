@@ -36,6 +36,7 @@ jobs:
       - name: Check dashboard HCI regressions
         run: |
           node test/v2/dashboard_hci_batch1_test.js
+          node test/v2/dashboard_hci_batch2_test.js
       - name: Check dashboard cache tags track VERSION
         run: |
           node test/v2/check_cache_tags.js

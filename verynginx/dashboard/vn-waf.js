@@ -7,7 +7,7 @@
     window.VN.modules = window.VN.modules || {};
 
     window.VN.modules['vnwaf'] = function createvnwafModule(shared) {
-        const { ctx, view, api, store, page, showToast, showConfirm, validateMatcherIps, asList, mbBindTarget } = shared;
+        const { ctx, view, api, store, page, showToast, showUndoToast, showConfirm, validateMatcherIps, asList, mbBindTarget } = shared;
         // Vue Composition API
         const { reactive, ref, computed, watch } = Vue;
 
@@ -210,9 +210,9 @@
 
     // ---- Factory drift notice (rules tab) ----
     // Runtime rules vs shipped factory defaults (GET /waf/rules/factory-drift).
-    // null = render nothing: 0 drift, non-success payload, missing/unknown
-    // `kind`, 401/session_expired and network errors all fall through silently.
+    // null + no error = render nothing (0 drift); check failure is separate.
     const wafDrift = ref(null);
+    const wafDriftError = ref('');
     const wafDriftOpen = ref(false);
     const gWafDrift = shared.createStaleGuard();
 
@@ -221,21 +221,29 @@
     async function loadWafDrift() {
       const tok = gWafDrift.mark();
       let next = null;
+      let error = '';
       try {
         const d = await api('GET', '/verynginx/waf/rules/factory-drift');
-        if (d && d.ret === 'success' && d.data) {
+        if (!d || d.ret !== 'success' || !d.data) {
+          error = (d && (d.message || d.err)) || '出厂差异检查失败';
+        } else {
           const items = asList(d.data.drift);
           const counts = { content: 0, action: 0, missing: 0 };
-          let ok = items.length > 0;
+          let ok = true;
           for (const it of items) {
-            // Unknown/absent kind (older or partial payload) → no banner.
+            // Unknown/absent kind (older or partial payload) → explicit error,
+            // not a misleading "no drift" result.
             if (!it || (it.kind !== 'content' && it.kind !== 'action' && it.kind !== 'missing')) { ok = false; break; }
             counts[it.kind]++;
           }
-          if (ok) next = { items, counts, checked: d.data.checked };
+          if (!ok) error = '出厂差异检查返回未知项';
+          else if (items.length > 0) next = { items, counts, checked: d.data.checked };
         }
-      } catch (e) { /* silent: failures render nothing */ }
+      } catch (e) {
+        error = (e && e.message) || String(e) || '出厂差异检查失败';
+      }
       if (!gWafDrift.isCurrent(tok)) return;
+      wafDriftError.value = error;
       const had = wafDrift.value;
       wafDrift.value = next;
       if (next && !had) wafDriftOpen.value = false;
@@ -1012,11 +1020,12 @@
 
     // ---- Rule delete / toggle / pagination (used from KB page too) ----
     async function wafDeleteRule(rule) {
+      const snapshot = JSON.parse(JSON.stringify(rule));
       if (!await showConfirm({
         title: '删除 WAF 规则',
         message: `确认删除规则 "${rule.name}"？\n\n`
           + `此规则当前命中 ${rule.hit_count || 0} 次，停用或删除后命中统计将停止累计。\n`
-          + '删除后无法通过界面恢复，但可在历史记录中回滚到上一版本。',
+          + '删除后可在 10 秒内撤销恢复这一条（不恢复历史 hit_count）；历史记录也可整集回滚。',
         type: 'danger',
         confirmLabel: '删除',
       })) return;
@@ -1024,9 +1033,14 @@
       try {
         const d = await api('DELETE', '/verynginx/waf/rules/' + rule.id);
         if (d.ret === 'success') {
-          // No per-rule undo API; do not render a placeholder undo button.
-          // History rollback restores a whole-set snapshot, not only this rule.
-          showToast(`已删除规则 "${rule.name}"`, 'success');
+          showUndoToast(`已删除规则 "${rule.name}"`, async () => {
+            // Real per-rule restore: re-create the deleted definition with its
+            // original id. Do not restore hit_count or created_at; create_rule
+            // starts a fresh rule version. Fails if the id has since been reused.
+            const d = await api('POST', '/verynginx/waf/rules', snapshot);
+            if (!d || d.ret !== 'success') throw new Error((d && (d.message || d.err)) || '恢复失败');
+            await loadWafRules();
+          });
           await loadWafRules();
         } else {
           wafError.value = d.message || 'Delete failed';
@@ -1088,7 +1102,9 @@
     view('wafAttackView', wafAttackView);
     view('wafError', wafError);
     view('wafDrift', wafDrift);
+    view('wafDriftError', wafDriftError);
     view('wafDriftOpen', wafDriftOpen);
+    view('loadWafDrift', loadWafDrift);
     view('wafDriftHint', wafDriftHint);
     view('wafRules', wafRules);
     const wafRulesTbl = shared.createTableTools(wafRules);
@@ -1103,6 +1119,7 @@
     const wafBulkBusy = ref(false);
     const wafBulkFailures = ref([]); // [{ id, name, error }]
     const wafBulkRetryEnable = ref(true);
+    const wafBulkProgress = ref({ done: 0, total: 0 });
     const wafAllSelected = computed(() =>
       wafRulesTbl.rows.length > 0 &&
       wafRulesTbl.rows.every(r => wafSelectedIds.value.includes(r.id))
@@ -1144,6 +1161,7 @@
         confirmLabel: enable ? '批量启用' : '批量禁用',
       })) return;
       wafBulkBusy.value = true;
+      wafBulkProgress.value = { done: 0, total: ids.length };
       const failed = [];
       let ok = 0;
       try {
@@ -1158,6 +1176,8 @@
             }
           } catch (e) {
             failed.push({ id, name: wafRuleDisplayName(id), error: (e && e.message) || String(e) || '未知错误' });
+          } finally {
+            wafBulkProgress.value.done++;
           }
         }
         const fail = failed.length;
@@ -1174,6 +1194,7 @@
     const wafBulkDisable = () => wafBulkSetEnable(false);
     view('wafSelectedIds', wafSelectedIds);
     view('wafBulkBusy', wafBulkBusy);
+    view('wafBulkProgress', wafBulkProgress);
     view('wafBulkFailures', wafBulkFailures);
     view('wafAllSelected', wafAllSelected);
     view('wafSelectedHiddenCount', wafSelectedHiddenCount);

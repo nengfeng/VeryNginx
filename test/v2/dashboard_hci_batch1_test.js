@@ -68,9 +68,10 @@ check('confirm modal supports concrete confirm/cancel labels + named dialog', ()
 });
 
 check('WAF delete has no placeholder undo button', () => {
-    assert(!waf.includes('showUndoToast')); // vn-waf no longer uses it
-    assert(waf.includes("showToast(`已删除规则 \"${rule.name}\"`, 'success')"));
+    // Batch 2 replaces the original placeholder with real per-rule restore.
+    assert(waf.includes('showUndoToast')); // real undo, not a no-op button
     assert(!waf.includes('WAF 规则撤销暂不支持直接恢复'));
+    assert(!waf.includes('No per-rule undo API; do not render a placeholder undo button'));
     assert(waf.includes("confirmLabel: '删除'"));
 });
 
@@ -85,7 +86,7 @@ check('WAF bulk operations expose hidden scope, failed items, retry + indetermin
     assert(html.includes('v-if="wafBulkFailures.length"'));
     assert(html.includes('@click="wafBulkRetry"'));
     assert(html.includes(':indeterminate.prop="wafSelectionIndeterminate"'));
-    assert(html.includes("@click=\"wafSelectedIds = [];wafBulkFailures=[]\""));
+    assert(html.includes("@click=\"wafSelectedIds = [];wafBulkFailures=[];wafBulkProgress={done:0,total:0}\""));
 });
 
 check('matcher + IP reputation dialogs use shared keyboard/focus lifecycle + names', () => {

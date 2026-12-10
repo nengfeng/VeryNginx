@@ -496,6 +496,10 @@
     const cmdPaletteOpen = ref(false);
     const cmdQuery = ref('');
     const kbShortcutsOpen = ref(false);
+    // Reuse shared modal keyboard/focus lifecycle without changing existing
+    // cmdPaletteOpen / kbShortcutsOpen call sites.
+    const cmdPaletteModal = reactive({ show: false });
+    const kbShortcutsModal = reactive({ show: false });
     view('cmdPaletteOpen', cmdPaletteOpen);
     view('cmdQuery', cmdQuery);
     view('kbShortcutsOpen', kbShortcutsOpen);
@@ -549,6 +553,12 @@
       if (e.key === 'ArrowDown') { e.preventDefault(); cmdIdx.value = Math.min(cmdIdx.value + 1, items.length - 1); items[cmdIdx.value]?.scrollIntoView({ block: 'nearest' }); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); cmdIdx.value = Math.max(cmdIdx.value - 1, 0); items[cmdIdx.value]?.scrollIntoView({ block: 'nearest' }); }
       else if (e.key === 'Enter') { e.preventDefault(); const action = cmdFiltered.value[cmdIdx.value]?.action; if (action) action(); cmdPaletteOpen.value = false; }
+      // Numeric command shortcuts work while the palette query is empty;
+      // once typing starts, digits are ordinary query input.
+      else if (/^[1-6]$/.test(e.key) && !cmdQuery.value.trim()) {
+        const action = CMD_ACTIONS.find(a => a.shortcut === e.key)?.action;
+        if (action) { e.preventDefault(); action(); cmdPaletteOpen.value = false; }
+      }
     });
 
     // Keyboard shortcuts reference list for the help modal
@@ -556,12 +566,18 @@
       ['⌘K', '打开命令面板'],
       ['?', '显示快捷键帮助'],
       ['Esc', '关闭弹窗/面板'],
-      ['1–6', '跳转到主导航项（仪表盘/WAF/内核封禁/配置/高级/关于）'],
+      ['1–6', '全局跳转；命令面板 query 为空时执行 palette shortcut；主导航仪表盘/WAF/内核封禁/配置/高级/关于'],
       ['⌘D', '切换深色/浅色模式'],
       ['←→', '在可排序表头间移动焦点'],
       ['Enter / Space', '对聚焦的列切换排序方向'],
     ];
     view('KB_SHORTCUTS', KB_SHORTCUTS);
+
+    // Register palette + help with shared Escape / Tab-trap / return-focus.
+    watch(cmdPaletteOpen, (v) => { cmdPaletteModal.show = v; });
+    watch(kbShortcutsOpen, (v) => { kbShortcutsModal.show = v; });
+    bindModal(cmdPaletteModal, { label: '命令面板', onClose: () => closeCmdPalette(), trackInput: false });
+    bindModal(kbShortcutsModal, { label: '快捷键帮助', onClose: () => { kbShortcutsOpen.value = false; }, trackInput: false });
 
     // Global keydown: Ctrl+K open palette, ? show shortcuts, Esc close either.
     // This runs BEFORE the modal Tab-trap handler so palette/shortcuts can
@@ -570,8 +586,8 @@
       // Ctrl/Cmd+K → command palette
       if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
         e.preventDefault();
-        cmdPaletteOpen.value = !cmdPaletteOpen.value;
-        if (cmdPaletteOpen.value) cmdQuery.value = '';
+        if (cmdPaletteOpen.value) closeCmdPalette();
+        else openCmdPalette();
         return;
       }
       // ? → shortcuts help (only when not typing in an input)
@@ -608,12 +624,24 @@
         }
       }
     });
-    // Close palette/shortcuts on Escape (separate from modal Escape trap).
+
+    // Mobile navigation: Escape + outside click + keyboard return focus.
+    function restoreMobileNavFocus() {
+      const toggle = document.getElementById('mobile-nav-toggle');
+      if (toggle && typeof toggle.focus === 'function') toggle.focus();
+    }
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        if (cmdPaletteOpen.value) { closeCmdPalette(); e.preventDefault(); }
-        else if (kbShortcutsOpen.value) { kbShortcutsOpen.value = false; e.preventDefault(); }
+      if (e.key === 'Escape' && mobileNavOpen.value) {
+        e.preventDefault();
+        mobileNavOpen.value = false;
+        restoreMobileNavFocus();
       }
+    });
+    document.addEventListener('click', (e) => {
+      if (!mobileNavOpen.value) return;
+      const target = e.target;
+      const inside = target && typeof target.closest === 'function' && target.closest('#topnav');
+      if (!inside) mobileNavOpen.value = false;
     });
 
     // view('theme', theme); is BELOW — keep intro setup here, defer onLogout
@@ -1294,7 +1322,10 @@
       const keys = Object.keys(obj);
       if (keys.length === 1 && keys[0] === 'Composite') {
         const c = obj.Composite || {};
-        const logic = ['AND', 'OR', 'NOT'].includes(c.operator) ? c.operator : 'OR';
+        if (c.operator !== undefined && !['AND', 'OR', 'NOT'].includes(c.operator)) {
+          throw new Error('无法可视化编辑未知 Composite 运算 ' + c.operator + '；请保留 JSON 模式');
+        }
+        const logic = c.operator === undefined ? 'OR' : c.operator;
         if (!Array.isArray(c.conditions) || c.conditions.length === 0) throw new Error('Composite.conditions 不能为空');
         const rows = [];
         for (const cond of c.conditions) {
@@ -1318,11 +1349,20 @@
       const field = keys[0];
       const c = cond[field];
       if (!c || typeof c !== 'object') throw new Error('字段 ' + field + ' 的条件必须是对象');
+      if (!MB_FIELDS.some(f => f.key === field)) {
+        throw new Error('无法可视化编辑未知字段 ' + field + '；请保留 JSON 模式');
+      }
+      if (c.operator !== undefined && !['≈', '!≈', '=', '*'].includes(c.operator)) {
+        throw new Error('无法可视化编辑未知运算 ' + c.operator + '；请保留 JSON 模式');
+      }
+      if (c.name_operator !== undefined && !['=', '≈', '*'].includes(c.name_operator)) {
+        throw new Error('无法可视化编辑未知名称运算 ' + c.name_operator + '；请保留 JSON 模式');
+      }
       const row = mbNewRow();
-      row.field = MB_FIELDS.some(f => f.key === field) ? field : 'URI';
-      row.op = ['≈', '!≈', '=', '*'].includes(c.operator) ? c.operator : '≈';
+      row.field = field;
+      row.op = c.operator === undefined ? '≈' : c.operator;
       row.value = c.value != null ? String(c.value) : '';
-      row.nameOp = ['=', '≈', '*'].includes(c.name_operator) ? c.name_operator : '=';
+      row.nameOp = c.name_operator === undefined ? '=' : c.name_operator;
       row.nameVal = c.name_value != null ? String(c.name_value) : '';
       return row;
     }
@@ -1471,7 +1511,7 @@
     }
 
     function topModalOverlay() {
-      const overlays = document.querySelectorAll('.modal-overlay');
+      const overlays = document.querySelectorAll('.modal-overlay,.cmd-overlay');
       return overlays.length ? overlays[overlays.length - 1] : null;
     }
 

@@ -229,6 +229,31 @@ function main() {
     if (rInner === true && mb.rows.length === 1 && mb.rows[0].value === '/a') ok('inner _ keys stripped inside Composite conditions');
     else ko('inner _ strip in Composite: ' + JSON.stringify(mb.rows) + ' err=' + mb.error);
 
+    // Unknown fields / operators must remain in JSON, never silently reset.
+    mb.mode = 'json'; mb.error = '';
+    mb.json = JSON.stringify({ Foo: { operator: '=', value: 'x' } });
+    const unknownField = e.mbRawToRows();
+    if (unknownField === false && mb.mode === 'json' && /未知字段/.test(mb.error)) ok('unknown field rejected, not reset to URI');
+    else ko('unknown field reset: ' + mb.error + ' mode=' + mb.mode);
+
+    mb.mode = 'json'; mb.error = '';
+    mb.json = JSON.stringify({ URI: { operator: '???', value: 'x' } });
+    const unknownOp = e.mbRawToRows();
+    if (unknownOp === false && mb.mode === 'json' && /未知运算/.test(mb.error)) ok('unknown operator rejected, not reset to ≈');
+    else ko('unknown operator reset: ' + mb.error + ' mode=' + mb.mode);
+
+    mb.mode = 'json'; mb.error = '';
+    mb.json = JSON.stringify({ URI: { operator: '=', value: 'x', name_operator: '???' } });
+    const unknownNameOp = e.mbRawToRows();
+    if (unknownNameOp === false && mb.mode === 'json' && /未知名称运算/.test(mb.error)) ok('unknown name operator rejected');
+    else ko('unknown name operator reset: ' + mb.error + ' mode=' + mb.mode);
+
+    mb.mode = 'json'; mb.error = '';
+    mb.json = JSON.stringify({ Composite: { operator: 'XOR', conditions: [ { URI: { operator: '=', value: 'x' } } ] } });
+    const unknownComposite = e.mbRawToRows();
+    if (unknownComposite === false && mb.mode === 'json' && /Composite/.test(mb.error)) ok('unknown Composite operator rejected, not reset to OR');
+    else ko('unknown Composite operator reset: ' + mb.error + ' mode=' + mb.mode);
+
     finish();
 }
 

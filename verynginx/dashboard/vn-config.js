@@ -45,6 +45,22 @@
       editMatcherModal.show = true;
     }
 
+    function matcherReferences(name) {
+      const refs = [];
+      const groups = (cfg.value && cfg.value.rule) || {};
+      for (const group of Object.keys(groups).sort()) {
+        const list = Array.isArray(groups[group]) ? groups[group] : [];
+        for (let i = 0; i < list.length; i++) {
+          const rule = list[i] || {};
+          if (rule.matcher === name) {
+            refs.push(group + '[' + (i + 1) + '] ' + (rule.id || rule.name || '未命名规则'));
+          }
+        }
+      }
+      return refs;
+    }
+    ctx('matcherReferences', matcherReferences);
+
     const matcherSaving = ref(false);
     async function saveMatcher() {
       const name = (editMatcherModal.name || '').trim();
@@ -57,8 +73,9 @@
         return;
       }
       // Reject empty / duplicate names instead of silently overwriting.
-      const isRename = editMatcherModal._origName && editMatcherModal._origName !== name;
-      if (!isRename && cfg.value.matcher && cfg.value.matcher[name]) {
+      const originalName = editMatcherModal._origName || null;
+      const isRename = !!originalName && originalName !== name;
+      if (cfg.value.matcher && cfg.value.matcher[name] && name !== originalName) {
         showToast('匹配器名称已存在: ' + name, 'error');
         return;
       }
@@ -69,7 +86,19 @@
       matcherSaving.value = true;
       try {
         const newCfg = JSON.parse(JSON.stringify(cfg.value));
-        if (isRename) delete newCfg.matcher[editMatcherModal._origName];
+        newCfg.matcher = newCfg.matcher || {};
+        if (isRename) {
+          delete newCfg.matcher[originalName];
+          // Keep named-matcher consumers working; renaming must not leave
+          // dangling rule.matcher references that make server validation fail.
+          const groups = newCfg.rule || {};
+          for (const group of Object.keys(groups)) {
+            const list = Array.isArray(groups[group]) ? groups[group] : [];
+            for (const rule of list) {
+              if (rule && rule.matcher === originalName) rule.matcher = name;
+            }
+          }
+        }
         newCfg.matcher[name] = updated;
         const ok = await commitConfig(newCfg);
         if (ok) editMatcherModal.show = false;
@@ -81,7 +110,19 @@
     }
 
     async function deleteMatcher(name) {
-      if (!await showConfirm({ title: '删除匹配器', message: `删除匹配器 "${name}"?`, type: 'danger' })) return;
+      const refs = matcherReferences(name);
+      if (refs.length) {
+        const preview = refs.slice(0, 5).join('\n');
+        const rest = refs.length > 5 ? `\n…还有 ${refs.length - 5} 处` : '';
+        showToast(`匹配器 "${name}" 仍被 ${refs.length} 处规则引用，不能删除。\n${preview}${rest}`, 'error');
+        return;
+      }
+      if (!await showConfirm({
+        title: '删除匹配器',
+        message: `删除匹配器 "${name}"?\n\n已确认当前没有规则引用它。`,
+        type: 'danger',
+        confirmLabel: '删除',
+      })) return;
       const newCfg = JSON.parse(JSON.stringify(cfg.value));
       delete newCfg.matcher[name];
       await commitConfig(newCfg);
@@ -318,8 +359,15 @@
       const a = document.createElement('a');
       a.href = url;
       a.download = 'verynginx-config.json';
-      a.click();
-      URL.revokeObjectURL(url);
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      try {
+        a.click();
+      } finally {
+        a.remove();
+        // Revoking synchronously can cancel downloads in some browsers.
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
     }
 
     function importConfig() {

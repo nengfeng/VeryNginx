@@ -87,11 +87,12 @@
   <!-- App -->
   <template v-else>
     <div id="topnav">
-      <button class="hamburger" @click="mobileNavOpen = !mobileNavOpen" title="菜单" aria-label="切换导航菜单">
+      <button class="hamburger" id="mobile-nav-toggle" @click="mobileNavOpen = !mobileNavOpen" title="菜单" aria-label="切换导航菜单"
+              :aria-expanded="mobileNavOpen" aria-controls="primary-nav">
         <span></span><span></span><span></span>
       </button>
       <span class="brand">VeryNginx <small>v2{{ versionInfo.commit ? ' · ' + versionInfo.commit.slice(0,8) : '' }}</small></span>
-      <nav :class="{open: mobileNavOpen}" aria-label="主导航">
+      <nav id="primary-nav" :class="{open: mobileNavOpen}" aria-label="主导航">
         <button type="button" :class="{active:groupPage==='dashboard'}" @click="navigateTo('dashboard');mobileNavOpen=false">仪表盘</button>
         <button type="button" :class="{active:groupPage==='protect'}" @click="navigateTo('waf');mobileNavOpen=false">防护</button>
         <button type="button" :class="{active:groupPage==='system'}" @click="navigateTo('kb');mobileNavOpen=false">系统</button>
@@ -964,8 +965,11 @@
         <div v-if="wafTab==='rules' && wafRuleView==='list'">
           <details class="page-desc"><summary>说明</summary><div>查看所有已配置的 WAF 规则，可按分类和严重级别筛选。点击名称进入编辑，点击启用/禁用徽章可快速切换规则状态。</div></details>
           <div v-if="wafError" class="error" role="alert" style="margin-bottom:8px">{{ wafError }}</div>
-          <!-- Factory drift notice: rendered only when GET /waf/rules/factory-drift
-               reports divergence; silent (nothing rendered) on 0 drift or any failure. -->
+          <!-- Factory drift: no banner when checked + clean; explicit error when check failed. -->
+          <div v-if="wafDriftError" class="error" role="alert" style="margin-bottom:8px">
+            无法检查出厂差异：{{ wafDriftError }}
+            <button class="outline small" style="margin-left:12px" @click="loadWafDrift">重试</button>
+          </div>
           <div v-if="wafDrift" style="margin-bottom:8px;padding:8px 14px;background:rgba(244,162,97,.08);border:1px solid var(--warning);border-radius:6px;font-size:13px">
             <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
               <span>⚠ {{ wafDrift.items.length }} 条规则与出厂默认存在差异（内容 {{ wafDrift.counts.content }} · 动作 {{ wafDrift.counts.action }} · 缺失 {{ wafDrift.counts.missing }}）</span>
@@ -1001,7 +1005,10 @@
             </span>
             <button class="primary small" :disabled="wafBulkBusy" @click="wafBulkEnable"><span v-if="wafBulkBusy" class="spinner"></span>批量启用 ({{ wafSelectedIds.length }})</button>
             <button class="danger small" :disabled="wafBulkBusy" @click="wafBulkDisable"><span v-if="wafBulkBusy" class="spinner"></span>批量禁用 ({{ wafSelectedIds.length }})</button>
-            <button class="outline small" @click="wafSelectedIds = [];wafBulkFailures=[]">清除选择</button>
+            <button class="outline small" @click="wafSelectedIds = [];wafBulkFailures=[];wafBulkProgress={done:0,total:0}">清除选择</button>
+          </div>
+          <div v-if="wafBulkProgress.total" role="status" style="margin-bottom:8px;font-size:12px;color:var(--muted)">
+            {{ wafBulkBusy ? '正在处理' : '已处理' }} {{ wafBulkProgress.done }} / {{ wafBulkProgress.total }}<span v-if="wafBulkBusy">…</span>
           </div>
           <div v-if="wafBulkFailures.length" class="error" role="alert" style="margin-bottom:8px;font-size:12px">
             <strong>失败 {{ wafBulkFailures.length }} 条：</strong>
@@ -3070,11 +3077,11 @@
 
   <!-- Command Palette (Ctrl+K) -->
   <div v-if="cmdPaletteOpen" class="cmd-overlay" @click.self="closeCmdPalette">
-    <div class="cmd-palette">
+    <div class="cmd-palette" role="dialog" aria-modal="true" aria-label="命令面板">
       <div class="cmd-input-wrap">
         <span class="cmd-icon">⌕</span>
         <input id="cmd-palette-input" v-model="cmdQuery" placeholder="搜索命令…" autocomplete="off" spellcheck="false">
-        <kbd class="cmd-esc" @click="closeCmdPalette">Esc</kbd>
+        <button type="button" class="cmd-esc" @click="closeCmdPalette" aria-label="关闭命令面板">Esc</button>
       </div>
       <div class="cmd-list" v-if="cmdFiltered.length">
         <div v-for="(cmd, i) in cmdFiltered" :key="cmd.label" class="cmd-item" :class="{active: i === cmdIdx}" @click="cmdSelect(cmd.action)" @mouseenter="cmdIdx = i">
@@ -3089,11 +3096,11 @@
 
   <!-- Keyboard Shortcuts Help (?) -->
   <div v-if="kbShortcutsOpen" class="cmd-overlay" @click.self="kbShortcutsOpen=false">
-    <div class="cmd-palette" style="max-width:380px">
+    <div class="cmd-palette" role="dialog" aria-modal="true" aria-label="快捷键帮助" style="max-width:380px">
       <div class="cmd-input-wrap">
         <span class="cmd-icon">⌨</span>
         <span style="font-size:14px;font-weight:600;color:var(--text)">快捷键</span>
-        <kbd class="cmd-esc" @click="kbShortcutsOpen=false">Esc</kbd>
+        <button type="button" class="cmd-esc" @click="kbShortcutsOpen=false" aria-label="关闭快捷键帮助">Esc</button>
       </div>
       <table class="cmd-keys">
         <tbody>
@@ -3189,10 +3196,10 @@
 
 </template>
 </div>
-  <script src="/verynginx/static/vn-common.js?v=2.3.2-5"></script>
+  <script src="/verynginx/static/vn-common.js?v=2.3.2-6"></script>
   <script src="/verynginx/static/vn-dashboard.js?v=2.3.2-4"></script>
-  <script src="/verynginx/static/vn-config.js?v=2.3.2-2"></script>
-  <script src="/verynginx/static/vn-waf.js?v=2.3.2-6"></script>
+  <script src="/verynginx/static/vn-config.js?v=2.3.2-3"></script>
+  <script src="/verynginx/static/vn-waf.js?v=2.3.2-7"></script>
   <script src="/verynginx/static/vn-frequency.js?v=2.3.2-3"></script>
   <script src="/verynginx/static/vn-iploc.js?v=2.3.2-1"></script>
   <script src="/verynginx/static/vn-reputation.js?v=2.3.2-3"></script>
