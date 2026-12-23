@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1847,7 +1848,12 @@ func handleConnection(conn net.Conn, backend *NFTBackend) {
 		_ = conn.SetDeadline(time.Now().Add(connIdleTimeout))
 		env, err := readFrame(conn)
 		if err != nil {
-			if err != io.EOF {
+			// readFrame wraps io.ReadFull's error, so compare with errors.Is.
+			// A plain `err != io.EOF` never matches the wrapped error and logs
+			// every clean client disconnect as "read error: ...: EOF".
+			// io.ErrUnexpectedEOF (partial frame) is still a real protocol
+			// error and remains logged.
+			if !errors.Is(err, io.EOF) {
 				fmt.Fprintf(os.Stderr, "read error: %v\n", err)
 			}
 			return
