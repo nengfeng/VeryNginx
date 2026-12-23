@@ -604,8 +604,8 @@ function _M._test_set_shared(shared)
     test_shared = shared
 end
 
--- Forward declaration: atomic_write_json is defined further below (after
--- copy_file) but is referenced inside load_from_file, which appears earlier.
+-- Forward declaration: atomic_write_json is defined further below but is
+-- referenced inside load_from_file, which appears earlier.
 -- A `local function` is not visible before its declaration, so declare the
 -- binding here and assign it at the definition site.
 local atomic_write_json
@@ -2038,95 +2038,20 @@ function _M.load_from_file()
 end
 
 -- ---------------------------------------------------------------------------
--- Backup helpers
--- ---------------------------------------------------------------------------
-local function copy_file(src, dst)
-    local f_src, err = io.open(src, "rb")
-    if not f_src then return false, err end
-    local f_dst, err2 = io.open(dst, "wb")
-    if not f_dst then f_src:close() return false, err2 end
-
-    local buf, read_err = f_src:read("*all")
-    if read_err then
-        f_src:close() f_dst:close()
-        return false, read_err
-    end
-    local wrote, write_err = f_dst:write(buf or "")
-    local src_closed, src_close_err = f_src:close()
-    local dst_closed, dst_close_err = f_dst:close()
-    if not wrote then return false, write_err or "write failed" end
-    if not src_closed then return false, src_close_err or "source close failed" end
-    if not dst_closed then return false, dst_close_err or "destination close failed" end
-    return true
-end
-
--- ---------------------------------------------------------------------------
--- Durable atomic JSON write: tmp + fsync + rename + dir fsync.
+-- Durable atomic JSON write: unique 0600 tmp + fsync + mode + rename + dir
+-- fsync (shared implementation in core.fs).
 -- The previous tmp+rename (no fsync) left the rename target's data in the page
 -- cache; a crash between write and rename could truncate config.json, which on
 -- next boot decodes to nil and (historically) overwrote all rules with defaults.
 -- fsync makes the persisted config survive a power loss.
 -- ---------------------------------------------------------------------------
-local ffi_ok, ffi = pcall(require, "ffi")
-if ffi_ok then
-    ffi.cdef([[
-        int open(const char *pathname, int flags, int mode);
-        ssize_t write(int fd, const void *buf, size_t count);
-        int fsync(int fd);
-        int close(int fd);
-    ]])
-end
-
-local function fsync_dir(dir)
-    if not ffi_ok or not dir or dir == "" then return true end
-    local ok, result = pcall(function()
-        local fd = ffi.C.open(dir, 0, 0)  -- O_RDONLY
-        if not fd or fd < 0 then return false end
-        local synced = ffi.C.fsync(fd) == 0
-        local closed = ffi.C.close(fd) == 0
-        return synced and closed
-    end)
-    return ok and result == true
-end
-
 atomic_write_json = function(final_path, encoded)
-    local tmp_path = final_path .. ".tmp"
-    if ffi_ok then
-        local ok, result = pcall(function()
-            -- O_WRONLY(1) | O_CREAT(64) | O_TRUNC(512) = 577 ; mode 0640 = 416
-            local fd = ffi.C.open(tmp_path, 577, 416)
-            if not fd or fd < 0 then return false, "open temporary file failed" end
-            local buf = ffi.cast("const char *", encoded)
-            local written = ffi.C.write(fd, buf, #encoded)
-            local synced = ffi.C.fsync(fd) == 0
-            local closed = ffi.C.close(fd) == 0
-            if written ~= #encoded then return false, "short write" end
-            if not synced then return false, "fsync failed" end
-            if not closed then return false, "close failed" end
-            local renamed, rename_err = os.rename(tmp_path, final_path)
-            if not renamed then return false, rename_err or "rename failed" end
-            local dir = string.match(final_path, "^(.*)/[^/]*$")
-            if not fsync_dir(dir) then return false, "directory fsync failed" end
-            return true
-        end)
-        if ok and result == true then return true end
-        os.remove(tmp_path)
-        if ok then return false, result end
-        return false, tostring(result)
-    end
-    -- Fallback: buffered IO when FFI is unavailable.
-    local f = io.open(tmp_path, "w")
-    if not f then return false end
-    local wrote, write_err = f:write(encoded)
-    local closed, close_err = f:close()
-    if not wrote or not closed then
-        os.remove(tmp_path)
-        return false, write_err or close_err or "write/close failed"
-    end
-    local renamed, rename_err = os.rename(tmp_path, final_path)
-    if not renamed then os.remove(tmp_path) return false, rename_err end
-    fs.chmod(final_path, 416)  -- 0640 (nginx umask is 0)
-    return true
+    -- Unique O_EXCL 0600 temp (never a reused fixed .tmp that could carry an
+    -- old 0666 mode), final 0640 applied before rename, fsync file + dir.
+    return fs.write_atomic(final_path, encoded, 416, {
+        fsync = true,
+        dir_sync = true,
+    })
 end
 
 local function prune_backups(keep_count)
@@ -2159,17 +2084,19 @@ local function make_backup(final_path)
     local timestamp = math.floor(ngx and ngx.time() or os.time())
     local backup_dir = home_path() .. "configs/backups/"
     local backup_path = backup_dir .. "config." .. timestamp .. ".json"
-    os.execute("mkdir -p " .. string.format("%q", backup_dir))
+    local mok, merr = fs.mkdir_p(backup_dir, 493)  -- 0755 for new dirs only
+    if not mok then return nil, merr end
     -- A missing current config is NOT a backup failure: there is simply
     -- nothing to back up yet (first save on a fresh install, or a clean
     -- CI checkout). Only a real copy error blocks the publish.
     local probe = io.open(final_path, "rb")
-    if probe then
-        probe:close()
-    else
+    if not probe then
         return true, "no existing config to back up"
     end
-    local copied, copy_err = copy_file(final_path, backup_path)
+    local data, read_err = probe:read("*all")
+    probe:close()
+    if data == nil then return nil, read_err or "backup read failed" end
+    local copied, copy_err = fs.write_atomic(backup_path, data, 416)  -- 0640
     if not copied then return nil, copy_err end
     prune_backups(10)
     return backup_path

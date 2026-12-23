@@ -128,7 +128,10 @@ local function read_credentials(path)
             if k then
                 k = k:gsub("^%s+", ""):gsub("%s+$", "")
                 v = v:gsub("^%s+", ""):gsub("%s+$", "")
-                creds[k:lower()] = v
+                -- MySQL option files treat '-' and '_' interchangeably in
+                -- option names: ssl-mode / ssl_verify / ssl-mode=VERIFY_CA
+                -- must all reach the same normalized key.
+                creds[(k:lower():gsub("%-", "_"))] = v
             end
         end
     end
@@ -136,6 +139,7 @@ local function read_credentials(path)
     if not creds.user then return nil, "no user in " .. path end
     return creds
 end
+_M._read_credentials = read_credentials
 
 -- ---------------------------------------------------------------------------
 -- Connection
@@ -180,22 +184,41 @@ local function build_connect_opts(creds)
     opts.port = tonumber(creds.port) or 3306
 
     local ssl_mode = (creds.ssl_mode or ""):upper()
-    local want_ssl = (creds.ssl or ""):lower() == "1"
-        or (creds.ssl or ""):lower() == "true"
+    local ssl_flag = (creds.ssl or ""):lower()
+    local explicitly_disabled = ssl_mode == "DISABLED"
+    local want_ssl = ssl_flag == "1"
+        or ssl_flag == "true"
         or ssl_mode == "REQUIRED"
         or ssl_mode == "VERIFY_CA"
         or ssl_mode == "VERIFY_IDENTITY"
+    if explicitly_disabled then
+        -- ssl-mode=DISABLED wins over a leftover ssl=1 flag.
+        want_ssl = false
+    end
     if want_ssl then
         opts.ssl = true
         -- REQUIRED encrypts without verification (MySQL semantics); the
-        -- VERIFY_* modes and a bare ssl=1 verify the chain.
+        -- VERIFY_* modes and a bare ssl=1 verify the chain. An explicit
+        -- VERIFY_CA/VERIFY_IDENTITY is never silently downgraded by
+        -- ssl_verify=0; that switch only affects the bare ssl=1 path.
         local verify = true
-        if ssl_mode == "REQUIRED" then verify = false end
-        if creds.ssl_verify == "0" or creds.ssl_verify == "false" then
+        if ssl_mode == "REQUIRED" then
+            verify = false
+        elseif ssl_mode == "VERIFY_CA" or ssl_mode == "VERIFY_IDENTITY" then
+            verify = true
+        elseif creds.ssl_verify == "0" or creds.ssl_verify == "false" then
             verify = false
         end
         opts.ssl_verify = verify
-    elseif not is_local_mysql_host(opts.host) then
+        if ssl_mode == "VERIFY_IDENTITY" then
+            -- OpenResty validates the certificate hostname only when
+            -- sslhandshake receives server_name alongside ssl_verify=true.
+            if type(opts.host) ~= "string" or opts.host == "" then
+                return nil, "ssl_mode=VERIFY_IDENTITY requires a host"
+            end
+            opts.ssl_server_name = opts.host
+        end
+    elseif not explicitly_disabled and not is_local_mysql_host(opts.host) then
         -- lua-resty-mysql does support TLS; refuse to stay silent about a
         -- plaintext connection to a remote server.
         ngx.log(ngx.WARN, "mysql_monitor: connecting to ", opts.host,
@@ -217,7 +240,8 @@ local function get_conn()
     if not creds then return nil, cerr end
     local m = mysql:new()
     m:set_timeout(2000)
-    local opts = build_connect_opts(creds)
+    local opts, oerr = build_connect_opts(creds)
+    if not opts then return nil, "invalid TLS options: " .. tostring(oerr) end
     local cok, cerr2 = m:connect(opts)
     if not cok then
         return nil, "connect failed: " .. tostring(cerr2)

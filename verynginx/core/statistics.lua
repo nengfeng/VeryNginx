@@ -517,15 +517,15 @@ function _M.persist()
         end
     end
 
-    -- Atomic write via tmp + rename; v2 payload nests entries under host.
-    local tmp_path = path .. ".tmp"
-    local f = io.open(tmp_path, "w")
-    if f then
-        f:write(json.encode({ v = 2, data = data }, { indent = true }))
-        f:close()
-        if os.rename(tmp_path, path) then
-            fs.chmod(path, 416)  -- 0640 (nginx umask is 0)
-        end
+    -- Unique 0600 temp + chmod before rename (nginx runs with umask 0).
+    local encoded, err = json.encode({ v = 2, data = data }, { indent = true })
+    if not encoded then
+        ngx.log(ngx.WARN, "statistics: persist encode failed: ", tostring(err))
+        return
+    end
+    local ok, werr = fs.write_atomic(path, encoded, 416)  -- 0640
+    if not ok then
+        ngx.log(ngx.WARN, "statistics: persist write failed: ", tostring(werr))
     end
 end
 

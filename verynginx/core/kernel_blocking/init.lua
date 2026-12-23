@@ -247,20 +247,15 @@ function _M.persist()
             entries = entries,
         }
         local path = state_path()
-        local tmp = path .. ".tmp"
-        local encoded = json.encode(payload, { indent = true })
-        local f, ferr = io.open(tmp, "w")
-        if not f then
-            error("open tmp failed: " .. tostring(ferr))
-        end
-        f:write(encoded)
-        f:close()
-        local rok, rerr = os.rename(tmp, path)
-        if not rok then
-            error("rename failed: " .. tostring(rerr))
+        local encoded, enc_err = json.encode(payload, { indent = true })
+        if not encoded then
+            error("encode failed: " .. tostring(enc_err))
         end
         local fs = require "core.fs"
-        fs.chmod(path, 416)  -- 0640 (nginx umask is 0)
+        local rok, rerr = fs.write_atomic(path, encoded, 416)  -- 0640
+        if not rok then
+            error("atomic write failed: " .. tostring(rerr))
+        end
     end)
 
     release_lease(PERSIST_LEASE, token)

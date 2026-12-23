@@ -9,8 +9,10 @@
     window.VN.modules['vnwaf'] = function createvnwafModule(shared) {
         const { ctx, view, api, store, page, showToast, showUndoToast, showConfirm, validateMatcherIps, asList, mbBindTarget } = shared;
         // Sentinel understood by api/controllers/waf_rules.lua: explicitly
-        // remove a field when a staged edit clears it. JSON null cannot be
-        // used because dkjson decodes it to nil and the key vanishes.
+        // remove an optional field when a staged edit clears it. JSON null
+        // cannot be used because dkjson decodes it to nil and the key vanishes.
+        // The server only accepts the sentinel for the optional fields used
+        // below: description, tags, hosts, code and rate_limit.
         const VN_DELETE = '__vn_delete__';
         // Vue Composition API
         const { reactive, ref, computed, watch } = Vue;

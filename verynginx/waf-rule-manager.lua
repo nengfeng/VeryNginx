@@ -141,61 +141,15 @@ local WRIATBLE_DIR_KEY = "waf_rules:writable_dir"
 -- surface in this module).
 local function mkdir_recursive(path)
     if not path or path == "" then return end
-    -- Strip trailing slash(es): `lfs.attributes` / `lfs.mkdir` on a
-    -- trailing-slash path behave inconsistently, and `current:match("^(.-)/[^/]+$")`
-    -- fails to advance when current ends in "/", leaving a single-level parts
-    -- list whose lfs.mkdir silently fails (lfs.mkdir is not recursive).
+    -- core.fs creates only the missing components and sets mode on those
+    -- alone, so an existing ancestor (e.g. a 0700 data root) is never
+    -- widened, and lfs/ffi/shell fallbacks all report real failures.
     local p = path:gsub("/+$", "")
     if p == "" then p = "/" end
-    local ok_lfs, lfs = pcall(require, "lfs")
-    if ok_lfs then
-        -- Walk up from the leaf to the first existing directory, collecting
-        -- each missing component bottom-up.
-        local parts = {}
-        local current = p
-        while current and current ~= "/" do
-            local attr = lfs.attributes(current, "mode")
-            if attr == "directory" then break end
-            table.insert(parts, 1, current)
-            local parent = current:match("^(.*)/[^/]*$")
-            if not parent or parent == current then
-                current = "/"
-            else
-                current = parent
-            end
-        end
-        for _, d in ipairs(parts) do
-            -- lfs.mkdir returns (true) or (false, err) when the parent does
-            -- not exist — verify instead of assuming success, and fall back
-            -- to the shell if the leaf was not created (a half-created tree
-            -- must not leak into ensure_writable_dir's probe).
-            local mok, merr = lfs.mkdir(d)
-            if not mok then
-                ngx.log(ngx.WARN, "waf-rule-manager: mkdir ", d, " failed: ",
-                    tostring(merr or "unknown"))
-            end
-            pcall(function() lfs.chmod(d, 755) end)
-        end
-        if lfs.attributes(p, "mode") ~= "directory" then
-            ngx.log(ngx.WARN, "waf-rule-manager: lfs mkdir did not materialize ",
-                p, "; falling back to shell")
-            os.execute("mkdir -p '" .. p .. "' 2>/dev/null")
-        end
-        return
-    end
-    -- lfs unavailable (bare-Lua test host, or a minimal OpenResty build):
-    -- fall back to the shell. The path is always an internal constant or
-    -- config.resolve_path() result — never user input — so single-quoting
-    -- it is safe. AGENTS.md §1.5: do NOT use io.popen().close()'s exit
-    -- code to judge success; instead, verify the leaf directory actually
-    -- exists afterwards.
-    os.execute("mkdir -p '" .. p .. "' 2>/dev/null")
-    local probe = io.open(p .. "/.waf_probe", "w")
-    if probe then
-        probe:close()
-        os.remove(p .. "/.waf_probe")
-    else
-        ngx.log(ngx.ERR, "waf-rule-manager: mkdir -p may have failed for ", path)
+    local ok, err = fs.mkdir_p(p, 493)  -- 0755 for newly created dirs
+    if not ok then
+        ngx.log(ngx.WARN, "waf-rule-manager: mkdir ", p, " failed: ",
+            tostring(err or "unknown"))
     end
 end
 
@@ -215,10 +169,10 @@ local function ensure_writable_dir()
 
     local primary = config.resolve_path() .. "configs/"
     mkdir_recursive(primary)
-    local f = io.open(primary .. ".waf_write_test", "w")
-    if f then
-        f:close()
-        os.remove(primary .. ".waf_write_test")
+    local probe_path = primary .. ".waf_write_test"
+    local probe_ok = fs.write_atomic(probe_path, "", 384)
+    if probe_ok then
+        os.remove(probe_path)
         _writable_base = primary
     else
         -- primary is not writable (e.g. CI runner where /opt/verynginx is
@@ -226,10 +180,9 @@ local function ensure_writable_dir()
         -- directory actually materialized before committing to it.
         local fallback = "/tmp/verynginx/configs/"
         mkdir_recursive(fallback)
-        local fb_probe = io.open(fallback .. ".waf_write_test", "w")
-        if fb_probe then
-            fb_probe:close()
-            os.remove(fallback .. ".waf_write_test")
+        local fb_probe_path = fallback .. ".waf_write_test"
+        if fs.write_atomic(fb_probe_path, "", 384) then
+            os.remove(fb_probe_path)
             _writable_base = fallback
         else
             -- last resort: reuse primary even if the probe failed, so the
@@ -276,8 +229,11 @@ local DRIFT_WARN_KEY = "waf_rules:drift_warned"
 
 local function mark_drift_logged(shared)
     if shared then
+        -- OpenResty ngx.shared.DICT:add returns true on success, or
+        -- nil + "exists"/"no memory". Test stubs may return false instead,
+        -- so only an explicit truthy result means "we won the one-shot".
         local added = shared:add(DRIFT_WARN_KEY, 1, 0)
-        if added == false then return false end
+        if not added then return false end
         return true
     end
     if _drift_logged then return false end
@@ -511,11 +467,10 @@ function _M._save_rules_unlocked(rules, action, expected_version)
         old_f:close()
         if old_data and #old_data > 0 then
             local bk_path = backup_prefix() .. string.format("%.0f", ngx.now() * 1000) .. ".json"
-            local bf = io.open(bk_path, "w")
-            if bf then
-                bf:write(old_data)
-                bf:close()
-                fs.chmod(bk_path, 416)  -- 0640
+            local bok, berr = fs.write_atomic(bk_path, old_data, 416)  -- 0640
+            if not bok then
+                ngx.log(ngx.WARN, "waf-rule-manager: backup write failed: ",
+                    tostring(berr))
             end
         end
     end
@@ -563,23 +518,15 @@ function _M._save_rules_unlocked(rules, action, expected_version)
     end
     prune_backups()
 
-    -- 3. Atomic write
-    local tmp_path = path .. ".tmp"
-    local f = io.open(tmp_path, "w")
-    if not f then return false, "cannot open temp file" end
+    -- 3. Atomic write (unique 0600 temp, mode applied before rename)
     local encoded, err = jencode(data, { indent = true })
     if not encoded then
-        f:close()
-        os.remove(tmp_path)
         return false, "json encode failed: " .. tostring(err)
     end
-    f:write(encoded)
-    f:close()
-    local renamed, rerr = os.rename(tmp_path, path)
-    if not renamed then
-        return false, "rename failed: " .. tostring(rerr)
+    local wrote, werr = fs.write_atomic(path, encoded, 416)  -- 0640
+    if not wrote then
+        return false, "atomic write failed: " .. tostring(werr)
     end
-    fs.chmod(path, 416)  -- 0640 (nginx umask is 0)
 
     -- 4. Update shared dict chunks
     if shared then
@@ -664,16 +611,12 @@ function _M.record_history(rules, version, timestamp, action)
     end
 
     -- Write atomically
-    local tmp_path = path .. ".tmp"
-    local wf = io.open(tmp_path, "w")
-    if wf then
-        local encoded = jencode(history, { indent = true })
-        if encoded then
-            wf:write(encoded)
-        end
-        wf:close()
-        if os.rename(tmp_path, path) then
-            fs.chmod(path, 416)  -- 0640
+    local encoded = jencode(history, { indent = true })
+    if encoded then
+        local ok, err = fs.write_atomic(path, encoded, 416)  -- 0640
+        if not ok then
+            ngx.log(ngx.WARN, "waf-rule-manager: history write failed: ",
+                tostring(err))
         end
     end
 end
@@ -714,6 +657,34 @@ end
 -- ---------------------------------------------------------------------------
 -- merge_rule  — merge updates into rule, preserving runtime stats
 -- ---------------------------------------------------------------------------
+local DELETE_SENTINEL = "__vn_delete__"
+local DELETABLE_FIELDS = {
+    description = true,
+    tags = true,
+    code = true,
+    rate_limit = true,
+    hosts = true,
+}
+
+--- Apply an update field with the same sentinel/empty-hosts semantics as the
+--- controller (direct PUT and staged confirm must not diverge).
+-- Returns ok, err.
+function _M.apply_update_field(merged, k, v)
+    if v == DELETE_SENTINEL then
+        if not DELETABLE_FIELDS[k] then
+            return false, "field cannot be deleted: " .. tostring(k)
+        end
+        merged[k] = nil
+        return true
+    end
+    if k == "hosts" and type(v) == "table" and #v == 0 then
+        merged[k] = nil
+        return true
+    end
+    merged[k] = v
+    return true
+end
+
 function _M.merge_rule(rule, updates)
     local merged = {}
     for k, v in pairs(rule) do
@@ -724,7 +695,8 @@ function _M.merge_rule(rule, updates)
         -- index). Letting an update change it can create duplicate ids and
         -- orphan the old rule's runtime state.
         if k ~= "id" and k ~= "hit_count" and k ~= "last_triggered" and k ~= "last_matched_uri" then
-            merged[k] = v
+            local ok, err = _M.apply_update_field(merged, k, v)
+            if not ok then return nil, err end
         end
     end
     -- Restore runtime stats from original
@@ -775,8 +747,18 @@ function _M.validate_rule(rule)
     if not rule.action or not _M.ACTIONS[rule.action] then
         return false, "invalid action: " .. tostring(rule.action)
     end
+    -- Never persist the delete sentinel as a literal field value.
+    for k, v in pairs(rule) do
+        if v == DELETE_SENTINEL then
+            return false, "delete sentinel is not allowed in stored rule field: "
+                .. tostring(k)
+        end
+    end
     -- Optional per-host scoping (exact hostnames / "*.domain" wildcards).
-    local hok, herr = host_match.validate(rule.hosts)
+    -- An explicit empty list means "all hosts" and is accepted everywhere.
+    local hosts = rule.hosts
+    if type(hosts) == "table" and #hosts == 0 then hosts = nil end
+    local hok, herr = host_match.validate(hosts)
     if not hok then return false, herr end
     if rule.matcher == nil then
         return false, "matcher is required"
@@ -933,6 +915,9 @@ function _M.create_rule(rule)
 
     local now = os.date("!%Y-%m-%dT%H:%M:%SZ")
     local new_rule = deep_copy(rule)
+    if type(new_rule.hosts) == "table" and #new_rule.hosts == 0 then
+        new_rule.hosts = nil
+    end
     new_rule.id           = id
     new_rule.enable       = (rule.enable ~= false)
     new_rule.priority     = rule.priority or 100
@@ -959,7 +944,8 @@ function _M.update_rule(rule_id, updates)
             updates.updated_at = os.date("!%Y-%m-%dT%H:%M:%SZ")
             updates.version    = (r.version or 1) + 1
 
-            local merged = _M.merge_rule(r, updates)
+            local merged, merge_err = _M.merge_rule(r, updates)
+            if not merged then return false, merge_err end
             local ok_v, err_v = _M.validate_rule(merged)
             if not ok_v then return false, err_v end
             rules[i] = merged
@@ -1646,20 +1632,15 @@ function _M.persist_recent_hits()
     end
     if #entries == 0 then return end
     local path = ensure_writable_dir() .. "waf-recent-hits.json"
-    local tmp_path = path .. ".tmp"
-    local f = io.open(tmp_path, "w")
-    if not f then return end
     local encoded, err = json.encode(entries)
     if not encoded then
         ngx.log(ngx.WARN, "waf-rule-manager: persist encode failed: ", tostring(err))
-        f:close()
-        os.remove(tmp_path)
         return
     end
-    f:write(encoded)
-    f:close()
-    if os.rename(tmp_path, path) then
-        fs.chmod(path, 416)  -- 0640
+    local ok, werr = fs.write_atomic(path, encoded, 416)  -- 0640
+    if not ok then
+        ngx.log(ngx.WARN, "waf-rule-manager: recent-hits write failed: ",
+            tostring(werr))
     end
 end
 
@@ -1847,20 +1828,15 @@ function _M.persist_rule_stats()
     if next(stats) == nil then return end
 
     local path = ensure_writable_dir() .. "waf-rule-stats.json"
-    local tmp_path = path .. ".tmp"
-    local f = io.open(tmp_path, "w")
-    if not f then return end
     local encoded, err = json.encode(stats)
     if not encoded then
         ngx.log(ngx.WARN, "waf-rule-manager: stats persist encode failed: ", tostring(err))
-        f:close()
-        os.remove(tmp_path)
         return
     end
-    f:write(encoded)
-    f:close()
-    if os.rename(tmp_path, path) then
-        fs.chmod(path, 416)  -- 0640
+    local ok, werr = fs.write_atomic(path, encoded, 416)  -- 0640
+    if not ok then
+        ngx.log(ngx.WARN, "waf-rule-manager: stats write failed: ",
+            tostring(werr))
     end
 end
 

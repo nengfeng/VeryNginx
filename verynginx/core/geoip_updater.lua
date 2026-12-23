@@ -178,12 +178,11 @@ local function download_file(url, dest, timeout)
     })
     if not res then return false, "download failed: " .. tostring(err) end
     if res.status ~= 200 then return false, "HTTP " .. res.status end
-    local f, ferr = io.open(dest, "wb")
-    if not f then return false, "cannot write: " .. tostring(ferr) end
-    f:write(res.body)
-    f:close()
-    -- Read-only data file: owner rw, group/other r. core.fs works without lfs.
-    fs.chmod(dest, 420)  -- 0644
+    -- Unique 0600 temp + chmod 0644 before rename: a crashed/killed download
+    -- never leaves a 0666 file behind and concurrent attempts cannot share a
+    -- fixed .tmp path.
+    local ok, werr = fs.write_atomic(dest, res.body or "", 420)  -- 0644
+    if not ok then return false, "cannot write: " .. tostring(werr) end
     return true
 end
 -- Exported as _M._download_file for unit tests (redirect behaviour).
@@ -382,8 +381,8 @@ function _M.check_update(force)
                 end
             end
 
-            -- Download to temp file
-            local tmp_path = geodb_path .. ".tmp"
+            -- Download to a per-attempt temp file (never a shared fixed name)
+            local tmp_path = geodb_path .. ".tmp." .. random.hex(8)
             local dl_ok, dl_err = download_file(url, tmp_path)
             if not dl_ok then
                 fail_mirror("mirror " .. i .. " (" .. url .. "): " .. dl_err)

@@ -370,17 +370,34 @@ end
 -- be used: dkjson decodes null as nil, which disappears from the table before
 -- the merge loop ever sees it.
 local DELETE_SENTINEL = "__vn_delete__"
+-- Only optional fields may be explicitly cleared. Identity / required /
+-- runtime fields must never be removable through the sentinel.
+local DELETE_SENTINEL_FIELDS = {
+    description = true,
+    tags = true,
+    code = true,
+    rate_limit = true,
+    hosts = true,
+}
 
+-- Returns ok, err. Empty hosts arrays are normalized to "all hosts" (nil) so
+-- the API behaves the same whether the caller sends [] or the sentinel.
 local function apply_proposed(candidate, proposed)
     for k, v in pairs(proposed) do
         if k ~= "id" then
             if v == DELETE_SENTINEL then
+                if not DELETE_SENTINEL_FIELDS[k] then
+                    return false, "field cannot be deleted: " .. tostring(k)
+                end
+                candidate[k] = nil
+            elseif k == "hosts" and type(v) == "table" and #v == 0 then
                 candidate[k] = nil
             else
                 candidate[k] = v
             end
         end
     end
+    return true
 end
 
 --- POST /waf/rules/:id/stage - save a rule change as pending (not yet active)
@@ -411,7 +428,11 @@ local function handle_stage_waf_rule()
         if rule.id == rule_id then
             local candidate = {}
             for k, v in pairs(rule) do candidate[k] = v end
-            apply_proposed(candidate, args)
+            local aok, aerr = apply_proposed(candidate, args)
+            if not aok then
+                ngx.status = 400
+                return json.encode({ ret = "failed", message = "invalid proposed change: " .. tostring(aerr) })
+            end
             local vok, verr = waf_manager.validate_rule(candidate)
             if not vok then
                 ngx.status = 400
@@ -473,7 +494,11 @@ local function handle_confirm_waf_rule()
             -- mutating the live rule; reject invalid proposals entirely.
             local candidate = {}
             for k, v in pairs(rule) do candidate[k] = v end
-            apply_proposed(candidate, pending.proposed)
+            local aok, aerr = apply_proposed(candidate, pending.proposed)
+            if not aok then
+                ngx.status = 400
+                return json.encode({ ret = "failed", message = "invalid proposed change: " .. tostring(aerr) })
+            end
             local vok, verr = waf_manager.validate_rule(candidate)
             if not vok then
                 ngx.status = 400

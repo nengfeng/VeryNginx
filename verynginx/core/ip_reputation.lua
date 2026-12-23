@@ -1390,31 +1390,22 @@ function _M.persist()
     }
     local dir = resolve_path()
     -- The configs dir may not exist in the test host / minimal install;
-    -- create it (lfs preferred, shell fallback) before writing so persist
-    -- does not silently no-op and the round-trip data is actually lost.
-    do
-        local ok_lfs, lfs = pcall(require, "lfs")
-        if ok_lfs then
-            pcall(lfs.mkdir, dir)
-        else
-            -- Single-quote the path for the shell; escape any embedded quote
-            -- the standard way, so an install prefix cannot break out of the
-            -- command. (config.lua already rejects shell metacharacters in
-            -- config paths; this covers the module-root path too.)
-            fs.mkdir_p(dir, 493)  -- 0755
-        end
+    -- create it before writing so persist does not silently no-op and lose
+    -- the round-trip data.
+    local mok, merr = fs.mkdir_p(dir, 493)  -- 0755 for newly created dirs
+    if not mok then
+        ngx.log(ngx.WARN, "ip_reputation: cannot create persist dir: ",
+            tostring(merr))
     end
     local path = dir .. "ip-reputation-flagged.json"
-    local tmp = path .. ".tmp"
-    local f = io.open(tmp, "w")
-    if not f then
-        ngx.log(ngx.WARN, "ip_reputation: cannot open temp file for persist: ", tmp)
+    local encoded, enc_err = json.encode(payload, { indent = true })
+    if not encoded then
+        ngx.log(ngx.WARN, "ip_reputation: persist encode failed: ", tostring(enc_err))
         return
     end
-    f:write(json.encode(payload, { indent = true }))
-    f:close()
-    if os.rename(tmp, path) then
-        fs.chmod(path, 416)  -- 0640 (nginx umask is 0)
+    local ok, werr = fs.write_atomic(path, encoded, 416)  -- 0640
+    if not ok then
+        ngx.log(ngx.WARN, "ip_reputation: persist write failed: ", tostring(werr))
     end
 end
 

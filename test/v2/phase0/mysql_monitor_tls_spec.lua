@@ -68,4 +68,73 @@ describe("mysql_monitor connect options", function()
         assert.is_true(opts.ssl)
         assert.is_false(opts.ssl_verify)
     end)
+
+    it("ssl_mode=DISABLED wins over ssl=1", function()
+        local opts = mm._build_connect_opts({
+            user = "u", password = "p", host = "db.example.com",
+            ssl = "1", ssl_mode = "DISABLED",
+        })
+        assert.is_nil(opts.ssl)
+        assert.is_nil(opts.ssl_verify)
+    end)
+
+    it("never downgrades explicit VERIFY_CA / VERIFY_IDENTITY via ssl_verify=0", function()
+        for _, mode in ipairs({ "VERIFY_CA", "VERIFY_IDENTITY" }) do
+            local opts = mm._build_connect_opts({
+                user = "u", password = "p", host = "db.example.com",
+                ssl_mode = mode, ssl_verify = "0",
+            })
+            assert.is_true(opts.ssl)
+            assert.is_true(opts.ssl_verify, mode .. " must keep verification")
+        end
+    end)
+
+    it("maps VERIFY_IDENTITY to server_name hostname verification", function()
+        local opts = mm._build_connect_opts({
+            user = "u", password = "p", host = "db.example.com",
+            ssl_mode = "VERIFY_IDENTITY",
+        })
+        assert.is_true(opts.ssl)
+        assert.is_true(opts.ssl_verify)
+        assert.are.equal("db.example.com", opts.ssl_server_name)
+    end)
+
+    it("VERIFY_CA does not request hostname verification", function()
+        local opts = mm._build_connect_opts({
+            user = "u", password = "p", host = "db.example.com",
+            ssl_mode = "VERIFY_CA",
+        })
+        assert.is_true(opts.ssl_verify)
+        assert.is_nil(opts.ssl_server_name)
+    end)
+
+    it("accepts hyphenated MySQL option-file keys", function()
+        os.execute("mkdir -p /tmp/opencode")
+        local path = "/tmp/opencode/mysql-monitor-" .. tostring(os.time())
+            .. "-" .. tostring(math.random(1000000)) .. ".cnf"
+        local f = assert(io.open(path, "w"))
+        f:write("[client]\nuser=monitor\npassword=p\nhost=db.example.com\n"
+            .. "ssl-mode=VERIFY_IDENTITY\nssl-verify=0\n")
+        f:close()
+        local creds, err = mm._read_credentials(path)
+        os.remove(path)
+        assert.truthy(creds, tostring(err))
+        assert.are.equal("VERIFY_IDENTITY", creds.ssl_mode)
+        assert.are.equal("0", creds.ssl_verify)
+        local opts = mm._build_connect_opts(creds)
+        assert.is_true(opts.ssl)
+        assert.is_true(opts.ssl_verify)
+        assert.are.equal("db.example.com", opts.ssl_server_name)
+    end)
+
+    it("resty.mysql passes ssl_server_name to sslhandshake", function()
+        local f = assert(io.open("verynginx/resty/mysql.lua", "r"))
+        local body = f:read("*a")
+        f:close()
+        assert.truthy(body:find(
+            "sock:sslhandshake(false, self.ssl_server_name, self.ssl_verify)",
+            1, true))
+        assert.truthy(body:find("self.ssl_server_name = opts.ssl_server_name",
+            1, true))
+    end)
 end)

@@ -389,6 +389,33 @@ describe("WAF rules controller (P2-7)", function()
         assert.are.equal("SQLi", r.name)
     end)
 
+    it("rejects the delete sentinel on fields outside the deletable whitelist", function()
+        ngx.ctx.waf_rule_id = "r1"
+        req_args = { name = "__vn_delete__" }
+        ngx.status = 200
+        local d = json.decode(route("/waf/rules/:id/stage", "POST").h())
+        assert.are.equal(400, ngx.status)
+        assert.match("field cannot be deleted: name", d.message)
+        assert.is_nil(cfg():get(PENDING .. "r1"))
+    end)
+
+    it("treats an empty hosts array as clearing host scoping", function()
+        wm._rules[1] = {
+            id = "r1", name = "SQLi", category = "sqli", severity = "critical",
+            enable = true, priority = 10, hosts = { "example.com" },
+        }
+        ngx.ctx.waf_rule_id = "r1"
+        req_args = { hosts = {} }
+        ngx.status = 200
+        local stage = json.decode(route("/waf/rules/:id/stage", "POST").h())
+        assert.are.equal("success", stage.ret)
+        assert.is_nil(wm._last_candidate.hosts)
+        ngx.status = 200
+        local d = json.decode(route("/waf/rules/:id/confirm", "POST").h())
+        assert.are.equal("success", d.ret)
+        assert.is_nil(wm._rules[1].hosts)
+    end)
+
     it("DELETE /waf/rules/:id/pending discards or reports absence", function()
         local discard = route("/waf/rules/:id/pending", "DELETE")
         cfg():set(PENDING .. "r1", json.encode({ rule_id = "r1" }))
