@@ -131,6 +131,7 @@ describe("IPC Protocol client (mock socket)", function()
 
     it("client sends framed request and parses response", function()
         local sent_count = 0
+        local keepalive_count = 0
         local dkjson = require "dkjson"
         _G.ngx.socket = {
             tcp = function()
@@ -170,7 +171,11 @@ describe("IPC Protocol client (mock socket)", function()
                     resp_buf = string.sub(resp_buf, n + 1)
                     return data
                 end
-                function conn:setkeepalive() end
+                function conn:setkeepalive()
+                    keepalive_count = keepalive_count + 1
+                    return 1
+                end
+                function conn:getreusedtimes() return 0 end
                 function conn:close() end
                 return conn
             end,
@@ -181,6 +186,72 @@ describe("IPC Protocol client (mock socket)", function()
             { set = "scanner_drop", family = "ipv4" })
         assert.truthy(resp, "should get response: " .. tostring(err))
         assert.are.equal(1, sent_count)
+        -- A successful request must release the cosocket to the keepalive
+        -- pool; otherwise lua-nginx-module finalizes it when the timer ends
+        -- and the next timer sends on a dead socket.
+        assert.are.equal(1, keepalive_count)
+    end)
+
+    it("releases to keepalive pool and skips scope invalidation on pooled reuse", function()
+        local dkjson = require "dkjson"
+        local keepalive_count = 0
+        local disconnects = 0
+        package.preload["core.kernel_blocking.scope_binding"] = function()
+            return { on_ipc_disconnect = function() disconnects = disconnects + 1 end }
+        end
+        package.loaded["core.kernel_blocking.scope_binding"] = nil
+        _G.ngx.socket = {
+            tcp = function()
+                local conn = {}
+                local resp_buf = ""
+                function conn:settimeouts() end
+                function conn:settimeout() end
+                function conn:connect() return true end
+                function conn:send(data)
+                    local env = dkjson.decode(string.sub(data, 5))
+                    local resp = {
+                        version = 1, request_id = env.request_id,
+                        ok = true, result = {},
+                    }
+                    local body = dkjson.encode(resp)
+                    local len = #body
+                    local hdr = string.char(
+                        math.floor(len / 16777216) % 256, math.floor(len / 65536) % 256,
+                        math.floor(len / 256) % 256, len % 256)
+                    mock_responses[#mock_responses + 1] = hdr .. body
+                    return #data
+                end
+                function conn:receive(n)
+                    while #resp_buf < n and #mock_responses > 0 do
+                        resp_buf = resp_buf .. table.remove(mock_responses, 1)
+                    end
+                    if #resp_buf < n then return nil, "timeout" end
+                    local d = string.sub(resp_buf, 1, n)
+                    resp_buf = string.sub(resp_buf, n + 1)
+                    return d
+                end
+                function conn:setkeepalive(timeout)
+                    keepalive_count = keepalive_count + 1
+                    assert.are.equal(5000, timeout)
+                    return 1
+                end
+                -- Non-zero means the connection came from the cosocket pool:
+                -- the helper-side scope session is still alive.
+                function conn:getreusedtimes() return 1 end
+                function conn:close() end
+                return conn
+            end,
+        }
+        package.loaded["core.kernel_blocking.ipc_client"] = nil
+        local client = require "core.kernel_blocking.ipc_client"
+        local resp, err = client.request("health", "automatic", {})
+        assert.truthy(resp, "request failed: " .. tostring(err))
+        assert.are.equal(1, keepalive_count)
+        assert.are.equal(0, disconnects,
+            "pooled reuse must not invalidate the scope binding")
+
+        package.preload["core.kernel_blocking.scope_binding"] = nil
+        package.loaded["core.kernel_blocking.scope_binding"] = nil
     end)
     it("health retries transparently once on a stale closed socket", function()
         local dkjson = require "dkjson"
@@ -221,7 +292,8 @@ describe("IPC Protocol client (mock socket)", function()
                     resp_buf = string.sub(resp_buf, n + 1)
                     return d
                 end
-                function conn:setkeepalive() end
+                function conn:setkeepalive() return 1 end
+                function conn:getreusedtimes() return 0 end
                 function conn:close() end
                 return conn
             end,

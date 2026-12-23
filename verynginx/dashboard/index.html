@@ -2791,6 +2791,10 @@
            <label for="f-标签-逗号分隔">标签 (逗号分隔)</label>
            <input id="f-标签-逗号分隔" v-model="wafEditModal.tagsStr" type="text" placeholder="sqli, union" title="用于规则分类和搜索，不影响匹配行为">
         </div>
+        <div class="field">
+           <label for="f-适用域名">适用域名 (可选, 逗号分隔)</label>
+           <input id="f-适用域名" v-model="wafEditModal.hostsStr" type="text" placeholder="example.com, *.example.com" title="留空=对所有域名生效；只写精确域名或 *.domain 通配，规则仅在 Host 匹配时评估。用于多站点按 vhost 差异化防护。">
+        </div>
       </div>
       <div class="field">
          <label for="f-匹配器-JSON-">匹配器 (JSON) * <button type="button" class="linklike" @click="mbOpen('waf')" title="用可视化条件构建器生成匹配器">可视化编辑</button></label>

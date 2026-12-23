@@ -86,7 +86,10 @@ function wm.delete_rule(_id)
     if wm._delete_ok then return true end
     return false, wm._delete_err
 end
-function wm.validate_rule(_candidate) return wm._validate_ok, wm._validate_err end
+function wm.validate_rule(candidate)
+    wm._last_candidate = candidate
+    return wm._validate_ok, wm._validate_err
+end
 function wm._save_rules_through_config(_rules) return wm._save_ok, wm._save_err end
 function wm.restore_defaults(_opts)
     if wm._restore_result ~= nil then return wm._restore_result end
@@ -349,6 +352,41 @@ describe("WAF rules controller (P2-7)", function()
         assert.is_nil(cfg():get(PENDING .. "r1"))
         -- stage logged rule_staged first; confirm logs last
         assert.are.equal("rule_change_confirmed", audit_fake.events[#audit_fake.events].action)
+    end)
+
+    it("stage/confirm applies the __vn_delete__ sentinel to clear fields", function()
+        wm._rules[1] = {
+            id = "r1", name = "SQLi", description = "old", tags = { "a" },
+            code = 403,
+            rate_limit = { enable = true, max_hits = 5, window = 60, action = "log" },
+        }
+        ngx.ctx.waf_rule_id = "r1"
+        req_args = {
+            description = "__vn_delete__",
+            tags = "__vn_delete__",
+            code = "__vn_delete__",
+            rate_limit = "__vn_delete__",
+        }
+        ngx.status = 200
+        local stage = json.decode(route("/waf/rules/:id/stage", "POST").h())
+        assert.are.equal("success", stage.ret)
+        local cand = wm._last_candidate
+        assert.is_nil(cand.description)
+        assert.is_nil(cand.tags)
+        assert.is_nil(cand.code)
+        assert.is_nil(cand.rate_limit)
+        assert.are.equal("SQLi", cand.name)  -- untouched field survives
+
+        local confirm = route("/waf/rules/:id/confirm", "POST")
+        ngx.status = 200
+        local d = json.decode(confirm.h())
+        assert.are.equal("success", d.ret)
+        local r = wm._rules[1]
+        assert.is_nil(r.description)
+        assert.is_nil(r.tags)
+        assert.is_nil(r.code)
+        assert.is_nil(r.rate_limit)
+        assert.are.equal("SQLi", r.name)
     end)
 
     it("DELETE /waf/rules/:id/pending discards or reports absence", function()

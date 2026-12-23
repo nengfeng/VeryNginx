@@ -205,7 +205,7 @@ shared:incr("counter:" .. key, 1, 0, ttl)
 
 阈值与有效期定义在 `core/ip_reputation.lua` 的 `DEFAULTS.auto_whitelist`，`record_challenge_pass()` 读取 `config.ip_reputation.auto_whitelist`（不存在时回退 DEFAULTS）。
 
-> **注意**：`config.lua` 的 schema **未声明** `ip_reputation.auto_whitelist` 字段。`normalize_defaults` 用 `deep_copy` 保留 config.json 中的未知字段，因此**完整配置可生效**——但 schema 不会填默认值、不做验证，**部分配置会静默失效**（如只写 `threshold` 则 `enabled` 为 nil → feature 被关闭）。如需安全可配，应在 schema 的 `ip_reputation` 字段中补上 `auto_whitelist` 子表以获得默认值填充和验证。
+> **已修复（2026-12-23）**：`config.lua` 的 schema 现已声明 `ip_reputation.auto_whitelist`（`type=object` + `children`：`enabled`/`threshold`/`ttl`/`max_entries`，均带默认值与范围校验）。`normalize_defaults` 会补齐缺失子字段并验证类型，部分配置不再静默失效。`core/ip_reputation.lua` 的 `DEFAULTS.auto_whitelist` 仍是运行时回退（config 缺整段时）。
 
 | 配置 | 默认 | 说明 |
 |------|------|------|
@@ -359,7 +359,7 @@ auto_whitelist = { type = "table", default = {
 }}
 ```
 
-> **注意**：上面的 `auto_whitelist` 示例仅为字段形状说明。`config.lua` 的 schema 当前**未声明** `ip_reputation.auto_whitelist`——config.json 中写全字段可生效（`normalize_defaults` 的 `deep_copy` 会保留未知字段），但无默认值填充、无验证，部分配置会静默失效。目前未配置时实际生效值来自 `core/ip_reputation.lua` 的 `DEFAULTS.auto_whitelist`。
+> **已修复（2026-12-23）**：`config.lua` 的 schema 已声明 `ip_reputation.auto_whitelist`（`enabled`/`threshold`/`ttl`/`max_entries` 均有默认值与范围校验），部分配置会由 `normalize_defaults` 补齐并验证。`core/ip_reputation.lua` 的 `DEFAULTS.auto_whitelist` 仅作整段缺失时的运行时回退。
 
 ### 6.9 全量配置保存的乐观并发（X-Config-Hash / ETag）
 
@@ -583,7 +583,7 @@ registerPoll('health', {
 
 `healthSummary` computed 读取两个独立模式字段：
 
-- **应用层 WAF**：`cfg.value.mode`（`'enforce'` | `'observe'`） → `wafNote`
+- **应用层 WAF**：**没有全局 mode 字段**。`cfg.value.mode` 在 config 中不存在，`vn-dashboard.js` 的 `wafMode = cfg.value.mode || 'enforce'` 因此永远显示"拦截已生效"；实际是否拦截取决于每条规则的 `action`（`block`/`log`/`challenge`/`accept`）。要判断应用层是否"真在拦"，应看 `GET /waf/rules` 中 `action=block` 的规则数，而不是这个 mode。
 - **内核封禁**：`kb.effective.global_mode`（`'disabled'` | `'observe'` | `'enforce'`） → `kernelNote`
 
 两层分离显示，避免交叉误导：

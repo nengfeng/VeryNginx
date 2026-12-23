@@ -154,6 +154,58 @@ local function drop_conn()
     end
 end
 
+local function is_local_mysql_host(host)
+    if host == "localhost" or host == "::1" then return true end
+    if host:match("^127%.") or host:match("^10%.")
+        or host:match("^192%.168%.") then
+        return true
+    end
+    local second = tonumber(host:match("^172%.(%d+)%."))
+    if second and second >= 16 and second <= 31 then return true end
+    return false
+end
+
+-- Map MySQL defaults-file credentials to lua-resty-mysql connect options.
+-- Exported as _M._build_connect_opts for unit tests.
+local function build_connect_opts(creds)
+    local opts = {
+        user = creds.user,
+        password = creds.password,
+    }
+    if creds.socket and creds.socket ~= "" then
+        opts.path = creds.socket
+        return opts
+    end
+    opts.host = creds.host or "127.0.0.1"
+    opts.port = tonumber(creds.port) or 3306
+
+    local ssl_mode = (creds.ssl_mode or ""):upper()
+    local want_ssl = (creds.ssl or ""):lower() == "1"
+        or (creds.ssl or ""):lower() == "true"
+        or ssl_mode == "REQUIRED"
+        or ssl_mode == "VERIFY_CA"
+        or ssl_mode == "VERIFY_IDENTITY"
+    if want_ssl then
+        opts.ssl = true
+        -- REQUIRED encrypts without verification (MySQL semantics); the
+        -- VERIFY_* modes and a bare ssl=1 verify the chain.
+        local verify = true
+        if ssl_mode == "REQUIRED" then verify = false end
+        if creds.ssl_verify == "0" or creds.ssl_verify == "false" then
+            verify = false
+        end
+        opts.ssl_verify = verify
+    elseif not is_local_mysql_host(opts.host) then
+        -- lua-resty-mysql does support TLS; refuse to stay silent about a
+        -- plaintext connection to a remote server.
+        ngx.log(ngx.WARN, "mysql_monitor: connecting to ", opts.host,
+            " over plaintext TCP; set ssl=1 and ssl_mode=REQUIRED in the cnf,",
+            " or use a Unix socket")
+    end
+    return opts
+end
+_M._build_connect_opts = build_connect_opts
+
 local function get_conn()
     if conn then return conn end
     local ok, mysql = pcall(require, "resty.mysql")
@@ -165,16 +217,7 @@ local function get_conn()
     if not creds then return nil, cerr end
     local m = mysql:new()
     m:set_timeout(2000)
-    local opts = {
-        user = creds.user,
-        password = creds.password,
-    }
-    if creds.socket and creds.socket ~= "" then
-        opts.path = creds.socket
-    else
-        opts.host = creds.host or "127.0.0.1"
-        opts.port = tonumber(creds.port) or 3306
-    end
+    local opts = build_connect_opts(creds)
     local cok, cerr2 = m:connect(opts)
     if not cok then
         return nil, "connect failed: " .. tostring(cerr2)

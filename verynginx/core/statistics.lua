@@ -8,6 +8,7 @@
 local _M = {}
 local config = require "core.config"
 local dict_guard = require "core.dict_guard"
+local fs = require "core.fs"
 -- dkjson directly, not cjson-with-dkjson-fallback. This module writes state to
 -- disk with json.encode(payload, { indent = true }), and cjson's encode takes
 -- exactly one argument: it raised "bad argument #1 to 'encode' (expected 1
@@ -522,7 +523,9 @@ function _M.persist()
     if f then
         f:write(json.encode({ v = 2, data = data }, { indent = true }))
         f:close()
-        os.rename(tmp_path, path)
+        if os.rename(tmp_path, path) then
+            fs.chmod(path, 416)  -- 0640 (nginx umask is 0)
+        end
     end
 end
 

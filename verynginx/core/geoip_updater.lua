@@ -10,6 +10,7 @@ local audit = require "core.audit"
 local config = require "core.config"
 local random = require "core.random"
 local dict_guard = require "core.dict_guard"
+local fs = require "core.fs"
 
 local SHARED_DICT = "vn_config"
 local LOCK_KEY = "geoip_update_lock"
@@ -62,28 +63,12 @@ local function probe_mmdb_openable(path)
     return nil
 end
 
--- Ensure a directory exists, creating all parent directories as needed
--- Uses lfs.mkdir (Lua-native) for reliability in nginx worker context
+-- Ensure a directory exists, creating all parent directories as needed.
+-- core.fs tries lfs, then ffi, then mkdir -p, so a host without the LuaJIT
+-- lfs binding (only a Lua 5.3 lfs.so) still gets the directory created.
 local function ensure_dir(path)
     if not path or path == "" then return end
-    local lfs_ok, lfs = pcall(require, "lfs")
-    if not lfs_ok then
-        ngx.log(ngx.ERR, "geoip_updater: lfs required for directory operations")
-        return
-    end
-    -- Build list of directories to create (bottom-up)
-    local parts = {}
-    local current = path
-    while current and current ~= "" do
-        if lfs.attributes(current, "mode") == "directory" then break end
-        table.insert(parts, 1, current)
-        current = current:match("^(.-)/[^/]+$")
-    end
-    for _, d in ipairs(parts) do
-        lfs.mkdir(d)
-        -- Restrict to owner-write + world-readable (no group/other write).
-        pcall(function() lfs.chmod(d, 755) end)
-    end
+    fs.mkdir_p(path, 493)  -- 0755
 end
 
 -- Community mirrors that host MMDB-compatible files (no API key required)
@@ -197,8 +182,8 @@ local function download_file(url, dest, timeout)
     if not f then return false, "cannot write: " .. tostring(ferr) end
     f:write(res.body)
     f:close()
-    -- Use lfs.chmod instead of shell command
-    pcall(function() require("lfs").chmod(dest, 644) end)
+    -- Read-only data file: owner rw, group/other r. core.fs works without lfs.
+    fs.chmod(dest, 420)  -- 0644
     return true
 end
 -- Exported as _M._download_file for unit tests (redirect behaviour).

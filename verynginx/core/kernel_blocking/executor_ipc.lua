@@ -239,29 +239,53 @@ end
 -- ---------------------------------------------------------------------------
 -- replace_allow_snapshot(entries) -> ok, error?
 -- ---------------------------------------------------------------------------
-function _M.replace_allow_snapshot(entries)
+local ALLOW_SNAPSHOT_TRANSIENT = {
+	scope_validation_pending = true,
+	scope_rebind_busy = true,
+	send_error = true,
+	closed = true,
+	read_timeout = true,
+	connect_failed = true,
+	lock_timeout = true,
+}
+
+-- One allow-snapshot attempt. Returns true | nil, code.
+local function replace_allow_snapshot_once(entries)
 	-- Allow refresh is a write to the blocking surface: require a validated
 	-- scope (mirrors the helper-side checkDropBinding guard). A 0.0.0.0/0
 	-- allow would accept all traffic and silently disable kernel blocking.
 	local scoped, swhy = ensure_drop_scope()
 	if not scoped then
-		return false, swhy or "scope_validation_pending"
+		return nil, swhy or "scope_validation_pending"
 	end
 	local resp, err = client.request("replace_allow_snapshot", "whitelist", {
 		items = entries or {},
 		binding = scope_binding.binding_fields(),
 	})
 	if resp and resp.ok then
-		return true, nil
+		return true
 	end
 	if resp then
 		local code = err_code((resp.error and resp.error) or "replace_allow_snapshot_failed")
 		if is_scope_err(code) then
 			scope_binding.invalidate(code)
 		end
-		return false, code
+		return nil, code
 	end
-	return false, err or "replace_allow_snapshot_failed"
+	return nil, err or "replace_allow_snapshot_failed"
+end
+
+function _M.replace_allow_snapshot(entries)
+	-- The helper can restart between the allow-snapshot timer and the
+	-- reconcile that re-binds scope. One short retry closes that race instead
+	-- of leaving the kernel allow list stale for a whole 60s interval.
+	local ok, err = replace_allow_snapshot_once(entries)
+	if ok then return true, nil end
+	if ALLOW_SNAPSHOT_TRANSIENT[err] then
+		ngx.sleep(0.1)
+		return replace_allow_snapshot_once(entries)
+	end
+	return false, err
 end
 
 -- ---------------------------------------------------------------------------

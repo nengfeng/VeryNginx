@@ -13,6 +13,8 @@ local cjson_ok = pcall(require, "cjson")
 local json = cjson_ok and require("cjson") or require("dkjson")
 local config = require("core.config")
 local matcher = require("matcher.init")
+local fs = require("core.fs")
+local host_match = require("core.host_match")
 
 -- cjson.encode takes exactly 1 arg; dkjson accepts {indent=true} as 2nd arg
 local function jencode(data, opts)
@@ -266,8 +268,22 @@ end
 -- load_rules  — load from shared dict chunks, fallback to file
 -- ---------------------------------------------------------------------------
 -- Returns { version, timestamp, rules = [...] } or nil.
--- One-shot guard for the per-worker factory-drift WARN (disk loads only).
+-- One-shot guard for the factory-drift WARN (disk loads only). Shared across
+-- workers via vn_config so a 4-worker nginx logs this once, not once per
+-- worker. Falls back to a module flag when the shared dict is unavailable.
 local _drift_logged = false
+local DRIFT_WARN_KEY = "waf_rules:drift_warned"
+
+local function mark_drift_logged(shared)
+    if shared then
+        local added = shared:add(DRIFT_WARN_KEY, 1, 0)
+        if added == false then return false end
+        return true
+    end
+    if _drift_logged then return false end
+    _drift_logged = true
+    return true
+end
 
 function _M.load_rules()
     local shared = ngx.shared.vn_config
@@ -326,8 +342,7 @@ function _M.load_rules()
     -- surface factory drift once per worker. Upgrades keep the runtime file
     -- as-is and force-sync never touches action, so factory fixes can
     -- silently never arrive; make the divergence reviewable instead.
-    if rules_obj and not _drift_logged then
-        _drift_logged = true
+    if rules_obj and mark_drift_logged(shared) then
         pcall(function()
             local report = _M._factory_drift_report(rules_obj)
             if report and #report.drift > 0 then
@@ -500,6 +515,7 @@ function _M._save_rules_unlocked(rules, action, expected_version)
             if bf then
                 bf:write(old_data)
                 bf:close()
+                fs.chmod(bk_path, 416)  -- 0640
             end
         end
     end
@@ -563,6 +579,7 @@ function _M._save_rules_unlocked(rules, action, expected_version)
     if not renamed then
         return false, "rename failed: " .. tostring(rerr)
     end
+    fs.chmod(path, 416)  -- 0640 (nginx umask is 0)
 
     -- 4. Update shared dict chunks
     if shared then
@@ -655,7 +672,9 @@ function _M.record_history(rules, version, timestamp, action)
             wf:write(encoded)
         end
         wf:close()
-        os.rename(tmp_path, path)
+        if os.rename(tmp_path, path) then
+            fs.chmod(path, 416)  -- 0640
+        end
     end
 end
 
@@ -756,6 +775,9 @@ function _M.validate_rule(rule)
     if not rule.action or not _M.ACTIONS[rule.action] then
         return false, "invalid action: " .. tostring(rule.action)
     end
+    -- Optional per-host scoping (exact hostnames / "*.domain" wildcards).
+    local hok, herr = host_match.validate(rule.hosts)
+    if not hok then return false, herr end
     if rule.matcher == nil then
         return false, "matcher is required"
     end
@@ -1636,7 +1658,9 @@ function _M.persist_recent_hits()
     end
     f:write(encoded)
     f:close()
-    os.rename(tmp_path, path)
+    if os.rename(tmp_path, path) then
+        fs.chmod(path, 416)  -- 0640
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1835,7 +1859,9 @@ function _M.persist_rule_stats()
     end
     f:write(encoded)
     f:close()
-    os.rename(tmp_path, path)
+    if os.rename(tmp_path, path) then
+        fs.chmod(path, 416)  -- 0640
+    end
 end
 
 -- ---------------------------------------------------------------------------

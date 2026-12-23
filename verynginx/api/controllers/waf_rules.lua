@@ -366,6 +366,23 @@ local function handle_disable_waf_rule()
     return json.encode({ ret = "success", message = "rule disabled" })
 end
 
+-- Sentinel for "remove this field" in a staged rule change. JSON null cannot
+-- be used: dkjson decodes null as nil, which disappears from the table before
+-- the merge loop ever sees it.
+local DELETE_SENTINEL = "__vn_delete__"
+
+local function apply_proposed(candidate, proposed)
+    for k, v in pairs(proposed) do
+        if k ~= "id" then
+            if v == DELETE_SENTINEL then
+                candidate[k] = nil
+            else
+                candidate[k] = v
+            end
+        end
+    end
+end
+
 --- POST /waf/rules/:id/stage - save a rule change as pending (not yet active)
 local function handle_stage_waf_rule()
     local rule_id = ngx.ctx.waf_rule_id
@@ -394,9 +411,7 @@ local function handle_stage_waf_rule()
         if rule.id == rule_id then
             local candidate = {}
             for k, v in pairs(rule) do candidate[k] = v end
-            for k, v in pairs(args) do
-                if k ~= "id" then candidate[k] = v end
-            end
+            apply_proposed(candidate, args)
             local vok, verr = waf_manager.validate_rule(candidate)
             if not vok then
                 ngx.status = 400
@@ -458,19 +473,13 @@ local function handle_confirm_waf_rule()
             -- mutating the live rule; reject invalid proposals entirely.
             local candidate = {}
             for k, v in pairs(rule) do candidate[k] = v end
-            for k, v in pairs(pending.proposed) do
-                if k ~= "id" then candidate[k] = v end
-            end
+            apply_proposed(candidate, pending.proposed)
             local vok, verr = waf_manager.validate_rule(candidate)
             if not vok then
                 ngx.status = 400
                 return json.encode({ ret = "failed", message = "invalid proposed change: " .. tostring(verr) })
             end
-            for k, v in pairs(pending.proposed) do
-                if k ~= "id" then
-                    rule[k] = v
-                end
-            end
+            apply_proposed(rule, pending.proposed)
             updated = true
             break
         end

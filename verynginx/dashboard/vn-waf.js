@@ -8,6 +8,10 @@
 
     window.VN.modules['vnwaf'] = function createvnwafModule(shared) {
         const { ctx, view, api, store, page, showToast, showUndoToast, showConfirm, validateMatcherIps, asList, mbBindTarget } = shared;
+        // Sentinel understood by api/controllers/waf_rules.lua: explicitly
+        // remove a field when a staged edit clears it. JSON null cannot be
+        // used because dkjson decodes it to nil and the key vanishes.
+        const VN_DELETE = '__vn_delete__';
         // Vue Composition API
         const { reactive, ref, computed, watch } = Vue;
 
@@ -32,7 +36,7 @@
       show: false, mode: 'create',
       id: '', name: '', description: '', category: '', severity: '',
       action: 'block', code: 403, matcherJson: '{}',
-      tagsStr: '',
+      tagsStr: '', hostsStr: '',
       rateLimitEnabled: false, rateLimitMax: 10, rateLimitWindow: 60, rateLimitAction: 'log'
     });
     const wafEditError = ref('');
@@ -340,6 +344,7 @@
       wafEditModal.code = 403;
       wafEditModal.matcherJson = '{}';
       wafEditModal.tagsStr = '';
+      wafEditModal.hostsStr = '';
       wafEditModal.rateLimitEnabled = false;
       wafEditModal.rateLimitMax = 10;
       wafEditModal.rateLimitWindow = 60;
@@ -359,6 +364,7 @@
       wafEditModal.code = rule.code || 403;
       wafEditModal.matcherJson = JSON.stringify(rule.matcher, null, 2);
       wafEditModal.tagsStr = (rule.tags || []).join(', ');
+      wafEditModal.hostsStr = (rule.hosts || []).join(', ');
       if (rule.rate_limit && rule.rate_limit.enable) {
         wafEditModal.rateLimitEnabled = true;
         wafEditModal.rateLimitMax = rule.rate_limit.max_hits || 10;
@@ -372,6 +378,7 @@
         category: rule.category, severity: rule.severity,
         action: rule.action, code: rule.code || 403,
         matcher: rule.matcher, tags: rule.tags || [],
+        hosts: rule.hosts || [],
         rate_limit: rule.rate_limit || {}
       }, null, 2);
       wafEditError.value = '';
@@ -391,6 +398,7 @@
           code: wafEditModal.code || 403,
           matcher: JSON.parse(wafEditModal.matcherJson),
           tags: wafEditModal.tagsStr.split(',').map(t => t.trim()).filter(t => t),
+          hosts: wafEditModal.hostsStr.split(',').map(t => t.trim()).filter(t => t),
           rate_limit: wafEditModal.rateLimitEnabled ? {
             enable: true, max_hits: wafEditModal.rateLimitMax,
             window: wafEditModal.rateLimitWindow, action: wafEditModal.rateLimitAction
@@ -467,6 +475,7 @@
       if (ipErr) { wafEditError.value = ipErr; return; }
 
       const tags = m.tagsStr.split(',').map(t => t.trim()).filter(t => t);
+      const hosts = m.hostsStr.split(',').map(t => t.trim()).filter(t => t);
 
       const rule = {
         name: m.name,
@@ -486,6 +495,23 @@
           window: m.rateLimitWindow,
           action: m.rateLimitAction
         };
+      }
+
+      // Editing an existing rule: fields the operator explicitly cleared must
+      // reach the server as a delete sentinel. Omitting them (undefined) used
+      // to leave the old description/tags/code/rate_limit in place forever.
+      if (hosts.length) rule.hosts = hosts;
+
+      if (wafEditModal.mode === 'edit') {
+        let orig = {};
+        try { orig = JSON.parse(wafEditModal._originalRule || '{}'); } catch (e) { orig = {}; }
+        if (!m.description && orig.description) rule.description = VN_DELETE;
+        if (!tags.length && orig.tags && orig.tags.length) rule.tags = VN_DELETE;
+        if (!hosts.length && orig.hosts && orig.hosts.length) rule.hosts = VN_DELETE;
+        if ((m.code === '' || m.code == null) && orig.code) rule.code = VN_DELETE;
+        if (!m.rateLimitEnabled && orig.rate_limit && Object.keys(orig.rate_limit).length) {
+          rule.rate_limit = VN_DELETE;
+        }
       }
 
       wafSaving.value = true;

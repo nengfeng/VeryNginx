@@ -7,6 +7,7 @@ local _M = {}
 
 local config = require "core.config"
 local dict_guard = require "core.dict_guard"
+local fs = require "core.fs"
 
 -- Load maxminddb module lazily (may not be installed)
 local maxminddb
@@ -125,24 +126,13 @@ function _M.init(geodb_path)
         return false, "lua-resty-maxminddb module not loadable: " .. tostring(mm_err)
     end
     _geodb_path = geodb_path
-    -- Ensure parent directory exists
+    -- Ensure parent directory exists. core.fs falls back to ffi/shell when
+    -- lfs is not available to the worker's LuaJIT (only a Lua 5.3 lfs.so was
+    -- installed on some hosts, so the old lfs-only path silently did nothing).
     pcall(function()
         local dir = _geodb_path:match("^(.-)/[^/]+$")
         if dir and dir ~= "" then
-            local lfs_ok, lfs = pcall(require, "lfs")
-            if lfs_ok then
-                local parts = {}
-                local current = dir
-                while current and current ~= "" do
-                    if lfs.attributes(current, "mode") == "directory" then break end
-                    table.insert(parts, 1, current)
-                    current = current:match("^(.-)/[^/]+$")
-                end
-                for _, d in ipairs(parts) do
-                    lfs.mkdir(d)
-                    pcall(function() lfs.chmod(d, 755) end)
-                end
-            end
+            fs.mkdir_p(dir, 493)  -- 0755
         end
     end)
     local ok, result, new_err = pcall(mm.new, mm, _geodb_path)

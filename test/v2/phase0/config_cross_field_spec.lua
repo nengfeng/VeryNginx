@@ -149,7 +149,7 @@ describe("kernel_ip_blocking cross-field validation", function()
         kb.enabled = true
         kb.mode = "enforce"
         kb.topology = "direct"
-        kb.protected_addresses = { "10.0.0.1" }
+        kb.protected_addresses = { "10.0.0.1", "2a00:1450:4001::1" }
         kb.protected_ports = { 80 }
         kb.ipv6.enabled = true
         kb.ipv6.prefix_aggregation = true
@@ -206,5 +206,43 @@ describe("kernel_ip_blocking cross-field validation", function()
             kernel_ip_blocking = kb,
         })
         assert.is_true(ok, "should accept valid enforce: " .. tostring(err))
+    end)
+
+    it("rejects ipv6.enabled with no IPv6 protected_address", function()
+        ensure_ngx()
+        local kb = base_kb()
+        kb.enabled = true
+        kb.mode = "enforce"
+        kb.topology = "direct"
+        kb.protected_addresses = { "203.0.113.10" }
+        kb.protected_ports = { 80 }
+        kb.ipv6 = { enabled = true, prefix_aggregation = false }
+        kb.cc = kb.cc or {}
+        kb.cc.rule_ids = { "test_rule" }
+        local ok, err = config.validate_config({
+            version = "2.0", admin = {}, matcher = {}, rule = {},
+            kernel_ip_blocking = kb,
+        })
+        assert.is_false(ok)
+        assert.truthy(tostring(err):find("IPv6 protected_address", 1, true),
+            tostring(err))
+    end)
+
+    it("accepts ipv6.enabled with an IPv6 protected_address", function()
+        ensure_ngx()
+        local kb = base_kb()
+        kb.enabled = true
+        kb.mode = "enforce"
+        kb.topology = "direct"
+        kb.protected_addresses = { "2a00:1450:4001::1" }
+        kb.protected_ports = { 443 }
+        kb.ipv6 = { enabled = true, prefix_aggregation = false }
+        kb.cc = kb.cc or {}
+        kb.cc.rule_ids = { "test_rule" }
+        local ok, err = config.validate_config({
+            version = "2.0", admin = {}, matcher = {}, rule = {},
+            kernel_ip_blocking = kb,
+        })
+        assert.is_true(ok, "should accept IPv6 enforce: " .. tostring(err))
     end)
 end)

@@ -76,6 +76,7 @@ local CRAWLER_IDENTITY_RULE = { id = CRAWLER_IDENTITY_RULE_ID,
 local tls_fingerprint = require "core.tls_fingerprint"
 local javascript_verify = require "plugin.browser_verify.javascript_verify"
 local metrics = require "core.metrics"
+local host_match = require "core.host_match"
 local geoip = nil -- lazy loaded in on_access()
 local fingerprint_db = nil -- lazy loaded in on_access()
 local evidence = nil -- lazy loaded (kernel blocking evidence)
@@ -199,6 +200,10 @@ _M.UNINSPECTABLE_ID = UNINSPECTABLE_ID
 local function evaluate_rules(rules, ctx, ip)
     for _, rule in ipairs(rules) do
         if rule.enable == false then goto continue end
+        -- Per-host scoping: absent/empty hosts applies to every host.
+        if not host_match.matches(rule.hosts, ctx.request and ctx.request.host) then
+            goto continue
+        end
 
         local matcher_def = matcher.resolve(rule)
         if not matcher_def then goto continue end

@@ -17,6 +17,7 @@ local wlg = require "core.kernel_blocking.whitelist_generation"
 local cidr = require "core.cidr"
 local random = require "core.random"
 local dict_guard = require "core.dict_guard"
+local fs = require "core.fs"
 local DEFAULTS = {
     slot_size = 60,
     window_size = 300,
@@ -1400,8 +1401,7 @@ function _M.persist()
             -- the standard way, so an install prefix cannot break out of the
             -- command. (config.lua already rejects shell metacharacters in
             -- config paths; this covers the module-root path too.)
-            local quoted = dir:gsub("'", "'\\''")
-            os.execute("mkdir -p '" .. quoted .. "' 2>/dev/null")
+            fs.mkdir_p(dir, 493)  -- 0755
         end
     end
     local path = dir .. "ip-reputation-flagged.json"
@@ -1413,7 +1413,9 @@ function _M.persist()
     end
     f:write(json.encode(payload, { indent = true }))
     f:close()
-    os.rename(tmp, path)
+    if os.rename(tmp, path) then
+        fs.chmod(path, 416)  -- 0640 (nginx umask is 0)
+    end
 end
 
 -- Collect pending challenge state from shared dict (no-lru scan)

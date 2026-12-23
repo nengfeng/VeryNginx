@@ -9,6 +9,7 @@ local dict_guard = require "core.dict_guard"
 local random = require "core.random"
 local helpers = require "api.helpers"
 local cidr = require "core.cidr"
+local fs = require "core.fs"
 
 -- URL constants to keep schema lines short
 local GEOIP_UPDATE_URL = "https://download.maxmind.com/app/geoip_download"
@@ -1112,6 +1113,21 @@ local function validate_config(config)
                 if type(v) ~= "table" then
                     return false, path .. "." .. key .. " must be a table"
                 end
+                -- Reject unknown fields instead of silently preserving them:
+                -- a typo such as require_forward_confirm -> require_forward
+                -- would otherwise look configured but never take effect.
+                local allowed_vendor_keys = {
+                    enabled = true,
+                    ua_pattern = true,
+                    domains = true,
+                    require_forward_confirm = true,
+                }
+                for k in pairs(v) do
+                    if not allowed_vendor_keys[k] then
+                        return false, path .. "." .. key
+                            .. " has unknown field: " .. tostring(k)
+                    end
+                end
                 if v.enabled ~= nil and type(v.enabled) ~= "boolean" then
                     return false, path .. "." .. key .. ".enabled must be a boolean"
                 end
@@ -1356,6 +1372,21 @@ local function validate_config(config)
             local v6 = kb.ipv6 and kb.ipv6.enabled
             if not v4 and not v6 then
                 return false, "kernel_ip_blocking: enforce mode requires at least one enabled address family"
+            end
+            -- ipv6.enabled=true with only IPv4 protected_addresses builds an
+            -- empty ip6 drop chain: the knob looks on but blocks nothing.
+            if v6 then
+                local has_v6_addr = false
+                for _, a in ipairs(kb.protected_addresses or {}) do
+                    if type(a) == "string" and a:find(":", 1, true) then
+                        has_v6_addr = true
+                        break
+                    end
+                end
+                if not has_v6_addr then
+                    return false, "kernel_ip_blocking: ipv6.enabled requires at least one IPv6 "
+                        .. "protected_address (otherwise the ip6 drop chain has no target)"
+                end
             end
         end
 
@@ -2062,8 +2093,8 @@ atomic_write_json = function(final_path, encoded)
     local tmp_path = final_path .. ".tmp"
     if ffi_ok then
         local ok, result = pcall(function()
-            -- O_WRONLY(1) | O_CREAT(64) | O_TRUNC(512) = 577 ; mode 0644 = 420
-            local fd = ffi.C.open(tmp_path, 577, 420)
+            -- O_WRONLY(1) | O_CREAT(64) | O_TRUNC(512) = 577 ; mode 0640 = 416
+            local fd = ffi.C.open(tmp_path, 577, 416)
             if not fd or fd < 0 then return false, "open temporary file failed" end
             local buf = ffi.cast("const char *", encoded)
             local written = ffi.C.write(fd, buf, #encoded)
@@ -2094,6 +2125,7 @@ atomic_write_json = function(final_path, encoded)
     end
     local renamed, rename_err = os.rename(tmp_path, final_path)
     if not renamed then os.remove(tmp_path) return false, rename_err end
+    fs.chmod(final_path, 416)  -- 0640 (nginx umask is 0)
     return true
 end
 

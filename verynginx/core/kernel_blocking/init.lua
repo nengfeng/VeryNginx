@@ -259,6 +259,8 @@ function _M.persist()
         if not rok then
             error("rename failed: " .. tostring(rerr))
         end
+        local fs = require "core.fs"
+        fs.chmod(path, 416)  -- 0640 (nginx umask is 0)
     end)
 
     release_lease(PERSIST_LEASE, token)
@@ -782,13 +784,22 @@ end
 
 function _M.update_metrics(reconcile_result)
     local metrics = require "core.metrics"
-    local st = _M.status()
-    metrics.gauge("verynginx_kernel_block_candidates", st.counters.candidates)
-    metrics.gauge("verynginx_kernel_block_installed", st.counters.installed)
-    metrics.gauge("verynginx_kernel_block_desired", st.counters.desired)
+    -- Compute the gauges directly instead of going through status(): status()
+    -- performs an IPC health() round-trip, readiness.compute() and a bucket
+    -- history sample, none of which belong in a metrics update that runs after
+    -- every reconcile.
+    local sm_summary = sm.summarize()
+    local by_state = sm_summary.by_state
+    local installed = by_state.installed or 0
+    local candidates = math.max((sm_summary.total or 0) - installed, 0)
+    local token_bucket = require "core.kernel_blocking.token_bucket"
+    local enforce_status = token_bucket.enforce_status() or {}
+    metrics.gauge("verynginx_kernel_block_candidates", candidates)
+    metrics.gauge("verynginx_kernel_block_installed", installed)
+    metrics.gauge("verynginx_kernel_block_desired", desired.count_desired())
     metrics.gauge("verynginx_kernel_block_promotion_tokens",
-        st.promotion_bucket.tokens_available or 0)
-    metrics.gauge("verynginx_kernel_block_degraded", st.counters.degraded)
+        enforce_status.tokens or 0)
+    metrics.gauge("verynginx_kernel_block_degraded", by_state.degraded or 0)
     if reconcile_result and not reconcile_result.skipped then
         metrics.gauge("verynginx_kernel_block_reconcile_drift",
             #(reconcile_result.to_add or {}) + #(reconcile_result.to_remove or {}))
