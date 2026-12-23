@@ -562,12 +562,21 @@ function _M.status(_)
     -- Address the panel/API was addressed to (the local interface the
     -- connection came in on — typically the machine's public IP when the
     -- panel is reached from outside). Wildcards are reported as "".
-    local host_vars = ngx.var or {}
-    local host_ip = host_vars.server_addr or ""
-    if host_ip == "" or host_ip == "0.0.0.0" or host_ip == "::" or host_ip == "*" then
-        host_ip = ""
+    -- ngx.var is disabled in timer context (update_metrics calls status() from
+    -- the reconcile timer); indexing it there raises "API disabled in the
+    -- current context" and would lose every kernel_block metrics gauge. Guard
+    -- with pcall and report empty host fields when there is no request.
+    local host_ip, host_port = "", 0
+    local ok_var, server_addr, server_port = pcall(function()
+        return ngx.var.server_addr, ngx.var.server_port
+    end)
+    if ok_var then
+        host_ip = server_addr or ""
+        if host_ip == "0.0.0.0" or host_ip == "::" or host_ip == "*" then
+            host_ip = ""
+        end
+        host_port = tonumber(server_port) or 0
     end
-    local host_port = tonumber(host_vars.server_port) or 0
     return {
         host_ip = host_ip,
         host_port = host_port,

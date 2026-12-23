@@ -36,6 +36,17 @@ local WRITE_TIMEOUT   = 2000
 local MAX_REQUESTS_PER_CONN = 100
 local MAX_CONN_LIFETIME     = 20  -- seconds; MUST be < helper connIdleTimeout (30)
 
+-- Cosocket keepalive pool. Without releasing the socket to the per-worker
+-- pool after every request, lua-nginx-module finalizes (closes) the cosocket
+-- when the timer/request context ends, so the module-level cached socket goes
+-- dead between invocations. The next timer then fails with
+-- "send failed: closed" and scope-bound write ops (ensure_base / reconcile /
+-- add) intermittently fail. Releasing to the pool lets a later timer reuse the
+-- same connection AND keeps the helper-side per-connection scope session
+-- alive. Idle timeout MUST stay below the helper's connIdleTimeout (30s).
+local KEEPALIVE_IDLE_MS  = 5000
+local KEEPALIVE_POOL_SIZE = 1
+
 -- Socket path (validated to be fixed)
 local SOCK_TEMPLATE = "/run/verynginx/firewall-helper.sock"
 
@@ -126,6 +137,27 @@ local function close_socket_no_backoff()
     end
 end
 
+-- Release the current connection to the per-worker cosocket pool.
+-- The helper-side connection (and its per-connection scope session) stays
+-- alive, so scope binding is NOT invalidated. nginx owns the socket after
+-- this; `socket` must not be touched again.
+local function release_socket()
+    local s = socket
+    if not s then return end
+    socket = nil
+    socket_requests = 0
+    socket_born = nil
+    local call_ok, ka_ok, ka_err = pcall(function()
+        return s:setkeepalive(KEEPALIVE_IDLE_MS, KEEPALIVE_POOL_SIZE)
+    end)
+    if not call_ok or not ka_ok then
+        -- e.g. "connection in dubious state": do not leak a half-read socket.
+        ngx.log(ngx.DEBUG, "ipc_client: setkeepalive failed, closing: ",
+            tostring(ka_err))
+        pcall(function() s:close() end)
+    end
+end
+
 -- Acquire per-worker mutex for IPC request serialization.
 -- Uses vn_locks shared dict with atomic add for TTL-based lock.
 -- Token-based ownership prevents releasing stolen locks (AGENTS.md §12.2).
@@ -187,6 +219,20 @@ local function open_socket()
     end
     socket_born = ngx.time()
     socket_requests = 0
+    -- A connection fetched from the cosocket pool keeps the helper-side
+    -- per-connection scope session; a brand-new connection does not. Invalidate
+    -- the cached binding on a fresh connect so the executor re-runs ensure_base.
+    local ok_rt, reused = pcall(function() return socket:getreusedtimes() or 0 end)
+    if not ok_rt or reused == 0 then
+        local ok_disc, err_disc = pcall(function()
+            local sb = require "core.kernel_blocking.scope_binding"
+            sb.on_ipc_disconnect()
+        end)
+        if not ok_disc then
+            ngx.log(ngx.WARN, "kernel_blocking: on_ipc_disconnect failed: ",
+                tostring(err_disc))
+        end
+    end
     return true, nil
 end
 
@@ -328,6 +374,7 @@ function _M.request(operation, source, payload)
             return nil, "idempotency_conflict"
         end
         if envelope.ok then
+            release_socket()
             return envelope, nil
         else
             local ecode = envelope.error
@@ -336,6 +383,7 @@ function _M.request(operation, source, payload)
             elseif type(ecode) ~= "string" or ecode == "" then
                 ecode = "unknown_error"
             end
+            release_socket()
             return nil, ecode
         end
     end

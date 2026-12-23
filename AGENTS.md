@@ -1011,6 +1011,8 @@ verynginx/core/kernel_blocking/
 - **promote 记账失败必须补偿**：exec.add 成功后再写 desired/SM，两者任一失败（dict 满/索引锁超时，其自身按 §12.2 契约回滚记录）→ 若忽略即产生 actual-without-desired drift，下一轮 reconcile 会静默解封刚手工封禁的 IP。现补偿 exec.delete 并 500。
 - **pause 走 atomic_mutate**：report→edit→save 的读发生在拿锁之前，并发 POST /config 会被整份陈旧快照回滚（B4 同款 TOCTOU）。
 - **list 分页大小可配置，reconcile 用大页**：Go `List` 支持 payload 可选 `page_size`（默认 100，上限 4096，1 MiB 帧预算内 ~256KB JSON）；`executor_ipc.list` 透传该参数。`reconciliation.collect_actual` 用 `kb_cfg.reconcile_list_page_size`（默认 1000）——100k 条目从 1000+ 次 IPC 降到 ~100 次。mock 执行器默认 1000 与 Go 默认不一致，属预期（各自用各自默认）。schema 已声明 `reconcile_list_page_size`/`reconcile_chunk_size`（`kernel_ip_blocking` 是 `reject_unknown=true`，不声明会拒配）。
+- **IPC cosocket 必须 `setkeepalive` 入池，否则跨 timer 必死**：`ipc_client` 曾把 cosocket 缓存在模块级并跨 timer 复用。lua-nginx-module 在 timer/request 上下文结束时会 finalize（关闭）未入池的 cosocket，于是下一次 timer 的 `send` 报 `closed`，`ensure_base`/`reconcile`/`add` 等写操作间歇失败，日志刷 `send failed after 0/120 bytes: closed`。现每次请求结束 `setkeepalive(5000ms, 1)`，下次 `connect` 自动复用；`getreusedtimes()==0`（新建连接）时才 `on_ipc_disconnect()` 失效 scope binding。keepalive idle 必须小于 helper 的 `connIdleTimeout`(30s)。
+- **`status()` 在 timer 上下文不能直接读 `ngx.var`**：`update_metrics()` 从 reconcile timer 调 `status()`，而 `status()` 读 `ngx.var.server_addr/port`；timer 下访问抛 `API disabled in the current context`，被 `pcall` 吞成 WARN，导致 `verynginx_kernel_block_*` 指标永不更新。现用 `pcall` 包裹取值，无请求上下文时返回空 host。
 
 ### 12.3 API 控制器端点
 
