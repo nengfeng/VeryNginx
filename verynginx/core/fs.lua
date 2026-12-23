@@ -106,9 +106,7 @@ local function make_dir(d, mode, lfs)
         local ok, rc = pcall(function()
             return ffi.C.mkdir(d, mode)
         end)
-        if ok and rc == 0 then
-            -- created below
-        else
+        if not (ok and rc == 0) then
             -- EEXIST: another worker won the race; never chmod an existing dir.
             if ok and ffi.errno() == 17 and is_dir(d, lfs) then
                 return false, nil
@@ -119,11 +117,10 @@ local function make_dir(d, mode, lfs)
             return false, "mkdir_failed"
         end
     else
-        if shell_ok("mkdir -- " .. quote_shell(d) .. " 2>/dev/null") then
-            -- created below
-        elseif is_dir(d, lfs) then
-            return false, nil
-        else
+        if not shell_ok("mkdir -- " .. quote_shell(d) .. " 2>/dev/null") then
+            if is_dir(d, lfs) then
+                return false, nil
+            end
             return false, "mkdir_failed"
         end
     end
@@ -192,11 +189,10 @@ local function write_all_fd(fd, data)
     while off < len do
         local n = ffi.C.write(fd, buf + off, len - off)
         if n < 0 then
-            if ffi.errno() == 4 then -- EINTR
-                -- retry
-            else
+            if ffi.errno() ~= 4 then -- not EINTR
                 return false, "write failed"
             end
+            -- EINTR: retry
         elseif n == 0 then
             return false, "short write"
         else
