@@ -520,7 +520,8 @@ local function handle_confirm_waf_rule()
     -- Save the updated rules via config. On failure KEEP the pending slot so
     -- the operator can retry — deleting it here would silently destroy the
     -- staged change while the live rule set never received it.
-    local sok, serr = waf_manager._save_rules_through_config(rules)
+    local sok, serr = waf_manager._save_rules_through_config(rules,
+        rules_obj and rules_obj.version)
     if not sok then
         ngx.status = 500
         return json.encode({ ret = "failed", message = "rule change persist failed: " .. tostring(serr) })

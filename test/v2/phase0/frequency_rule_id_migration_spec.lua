@@ -88,6 +88,22 @@ describe("m1 Migration: b64url encode", function()
     end)
 end)
 
+describe("m1 Migration: LuaJIT (5.1) digest compatibility", function()
+    it("generates an ID when table.unpack is absent", function()
+        -- nginx in LNMP runs LuaJIT 2.1 (Lua 5.1): table.unpack does not
+        -- exist there. Temporarily hide it so a 5.3 CI run reproduces that.
+        local saved = table.unpack
+        table.unpack = nil
+        local ok, id = pcall(mig.generate_m1_id, 1,
+            { enable = true, key = "ip", limit = 100, window = 60 },
+            "missing", 0, {})
+        table.unpack = saved
+        assert.is_true(ok, tostring(id))
+        assert.is_string(id)
+        assert.truthy(#id > 0)
+    end)
+end)
+
 describe("m1 Migration: generate_m1_id", function()
     it("produces deterministic output for same input", function()
         local rule1 = { enable = true, key = "ip", limit = 100, window = 60 }

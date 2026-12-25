@@ -130,7 +130,16 @@ local function sha256_purelua_digest(preimage)
         local b = string.byte(preimage, i)
         h[((i-1) % 32) + 1] = (h[((i-1) % 32) + 1] * 31 + b) % 256
     end
-    return string.char(table.unpack(h))
+    -- Prefer unpack: one C call is far cheaper than 32 string.char calls +
+    -- concat. LNMP builds LuaJIT with LUAJIT_ENABLE_LUA52COMPAT (table.unpack
+    -- exists); other LuaJIT 2.1 builds only expose the Lua 5.1 global unpack.
+    local unpack_fn = table.unpack or unpack
+    if unpack_fn then
+        return string.char(unpack_fn(h))
+    end
+    local out = {}
+    for i = 1, 32 do out[i] = string.char(h[i]) end
+    return table.concat(out)
 end
 
 -- Tries to use ngx.hmac_sha256 or falls back to pure Lua

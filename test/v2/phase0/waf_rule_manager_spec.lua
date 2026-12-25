@@ -17,6 +17,11 @@ local function make_ngx()
             return true
         end,
         delete = function(_, k) shared_store[k] = nil end,
+        incr = function(_, k, n, init)
+            local cur = tonumber(shared_store[k]) or init or 0
+            shared_store[k] = cur + n
+            return shared_store[k]
+        end,
         flush_all = function() for k in pairs(shared_store) do shared_store[k] = nil end end,
     }
     _G.ngx = {
@@ -113,6 +118,17 @@ describe("waf-rule-manager real implementation", function()
         ok, err = wm.validate_rule(valid_rule({ description = "__vn_delete__" }))
         assert.is_false(ok)
         assert.match("delete sentinel", err)
+    end)
+
+    it("a version-conflicting save does not consume the shared version counter", function()
+        -- Claiming the next version before the optimistic-concurrency check
+        -- made every retry conflict forever ("expected N but found N+1").
+        ngx.shared.vn_config:flush_all()
+        ngx.shared.vn_config:set("waf_rules_save_version", 7)
+        local ok, err = wm._save_rules_unlocked({}, "update", 6)
+        assert.is_false(ok)
+        assert.match("version conflict", err)
+        assert.are.equal(7, ngx.shared.vn_config:get("waf_rules_save_version"))
     end)
 
     it("load_rules logs factory drift once across calls when shared:add returns nil,'exists'", function()

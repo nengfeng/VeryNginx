@@ -430,7 +430,17 @@ end
 function _M._save_rules_unlocked(rules, action, expected_version)
     local shared = ngx.shared.vn_config
     local current_version
+    local previous_version
     if shared then
+        -- Check optimistic concurrency BEFORE claiming the next version.
+        -- Claiming first made a rejected or failed save burn a version number,
+        -- so the shared counter drifted ahead of the last committed revision
+        -- and every retry conflicted ("expected N but found N+1") until reload.
+        previous_version = tonumber(shared:get("waf_rules_save_version")) or 0
+        if expected_version ~= nil and previous_version ~= expected_version then
+            return false, "rule version conflict: expected " .. tostring(expected_version)
+                .. " but found " .. tostring(previous_version) .. " (reload and retry)"
+        end
         current_version = shared:incr("waf_rules_save_version", 1, 0)
         if not current_version then
             return false, "shared dict unavailable for rules version"
@@ -439,16 +449,10 @@ function _M._save_rules_unlocked(rules, action, expected_version)
         current_version = 1
     end
 
-    -- Optimistic concurrency: if the caller loaded a specific version, reject
-    -- the save when another worker committed in between (version drift). This
-    -- closes the read-modify-write TOCTOU where two concurrent admins both
-    -- based on the same version would otherwise silently lose one another's
-    -- changes. The client must reload and retry.
-    if expected_version ~= nil then
-        local prev = current_version - 1
-        if prev ~= expected_version then
-            return false, "rule version conflict: expected " .. tostring(expected_version)
-                .. " but found " .. tostring(prev) .. " (reload and retry)"
+    -- Give the version back if the save fails before it commits.
+    local function rollback_version()
+        if shared then
+            shared:set("waf_rules_save_version", previous_version)
         end
     end
 
@@ -521,10 +525,12 @@ function _M._save_rules_unlocked(rules, action, expected_version)
     -- 3. Atomic write (unique 0600 temp, mode applied before rename)
     local encoded, err = jencode(data, { indent = true })
     if not encoded then
+        rollback_version()
         return false, "json encode failed: " .. tostring(err)
     end
     local wrote, werr = fs.write_atomic(path, encoded, 416)  -- 0640
     if not wrote then
+        rollback_version()
         return false, "atomic write failed: " .. tostring(werr)
     end
 
@@ -562,15 +568,19 @@ function _M._save_rules_unlocked(rules, action, expected_version)
         shared:set(VERSION_KEY, tostring(current_version))
     end
 
-    -- 5. Record history
-    _M.record_history(rules, current_version, timestamp, action)
+    -- 5. Record history (best effort: the rules are already committed, so a
+    -- history failure must not report the save as failed)
+    local hok, herr = pcall(_M.record_history, rules, current_version, timestamp, action)
+    if not hok then
+        ngx.log(ngx.WARN, "waf-rule-manager: history record failed: ", tostring(herr))
+    end
 
     return true
 end
 
 --- _save_rules_through_config — save rules via approval flow (used by confirm endpoint)
-function _M._save_rules_through_config(rules)
-    return _M.save_rules(rules, "confirm_pending")
+function _M._save_rules_through_config(rules, expected_version)
+    return _M.save_rules(rules, "confirm_pending", expected_version)
 end
 
 -- ---------------------------------------------------------------------------

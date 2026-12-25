@@ -241,6 +241,42 @@ describe("crawler_verify verdicts", function()
         assert.are.equal(cv.VERDICT_FAKE, cv.verify_sync("1.2.3.4", "baidu"))
     end)
 
+    it("does NOT condemn on SERVFAIL — an error answer is not 'no PTR'", function()
+        fresh()
+        -- lua-resty-dns returns an answers table with errcode=2 on SERVFAIL.
+        -- Reading its empty self as "no PTR record" turned a resolver outage
+        -- into a permanent fake verdict against real crawlers.
+        local servfail = { errcode = 2, errstr = "server failure" }
+        install_dns({
+            ["9.9.9.9"] = { ptr = servfail, a = servfail },
+            ["8.8.4.4"] = { ptr = servfail, a = servfail },
+        })
+        assert.are.equal(cv.VERDICT_UNKNOWN, cv.verify_sync("1.2.3.4", "baidu"))
+        assert.is_nil(cv.verdict("1.2.3.4"))
+    end)
+
+    it("does NOT condemn when the forward lookup SERVFAILs", function()
+        fresh()
+        local ptr = { { ptr = "baiduspider-1-2-3-4.crawl.baidu.com." } }
+        local servfail = { errcode = 2, errstr = "server failure" }
+        install_dns({
+            ["9.9.9.9"] = { ptr = ptr, a = servfail },
+            ["8.8.4.4"] = { ptr = ptr, a = servfail },
+        })
+        assert.are.equal(cv.VERDICT_UNKNOWN, cv.verify_sync("1.2.3.4", "baidu"))
+        assert.is_nil(cv.verdict("1.2.3.4"))
+    end)
+
+    it("still condemns when the resolver answers NXDOMAIN", function()
+        fresh()
+        local nxdomain = { errcode = 3, errstr = "name error" }
+        install_dns({
+            ["9.9.9.9"] = { ptr = nxdomain, a = nxdomain },
+            ["8.8.4.4"] = { ptr = nxdomain, a = nxdomain },
+        })
+        assert.are.equal(cv.VERDICT_FAKE, cv.verify_sync("1.2.3.4", "baidu"))
+    end)
+
     it("does NOT condemn when the resolvers simply do not answer", function()
         fresh()
         -- The regression that matters most: an outage in our own DNS must not

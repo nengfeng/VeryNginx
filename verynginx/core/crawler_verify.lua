@@ -253,6 +253,14 @@ local function ask_resolver(ns, ip, vendor)
         return nil, "PTR query failed: " .. tostring(qerr)
     end
     resolver_health[ns] = true
+    -- A non-zero rcode is not automatically negative evidence: NXDOMAIN (3)
+    -- means "this name does not exist", but SERVFAIL/REFUSED (2/5/...) mean
+    -- the resolver could not answer. Treating those as "no PTR record" would
+    -- let a DNS outage condemn a real crawler and cache that verdict.
+    local ptr_rcode = tonumber(answers.errcode) or 0
+    if ptr_rcode ~= 0 and ptr_rcode ~= 3 then
+        return nil, "PTR query error: " .. tostring(answers.errstr or ("rcode " .. ptr_rcode))
+    end
     if #answers == 0 then
         -- Answered, and the answer is "this address has no reverse name".
         -- Every vendor crawler has one, so this is evidence, not silence.
@@ -270,6 +278,10 @@ local function ask_resolver(ns, ip, vendor)
     local fwd, ferr = r:query(name, { qtype = r.TYPE_A })
     if ferr or not fwd then
         return nil, "forward lookup failed: " .. tostring(ferr)
+    end
+    local fwd_rcode = tonumber(fwd.errcode) or 0
+    if fwd_rcode ~= 0 and fwd_rcode ~= 3 then
+        return nil, "forward lookup error: " .. tostring(fwd.errstr or ("rcode " .. fwd_rcode))
     end
     if #fwd == 0 then
         return V_FAKE, name .. " has no A record to confirm it"
